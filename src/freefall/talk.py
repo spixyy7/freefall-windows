@@ -381,6 +381,7 @@ class Talk:
         self.request = ""
         self.open_apps: list[str] = []
         self.front = True
+        self.stayed = False  # the app it asked for was the one it was in
         self.moving = asyncio.Lock()  # held while one app takes another's place
 
     # ------------------------------------------------------------ starting
@@ -477,6 +478,7 @@ class Talk:
         if got.get("ok") is not True:
             return got["why"] if got.get("why") in NOT_GONE else "none"
         app = str(got.get("app") or "").removesuffix(".exe")
+        self.stayed = app.lower() == self.app.lower()
         self.front = got.get("front") is not False
         # Finished even when the user stops meanwhile: half a change of apps
         # would leave the session without one.
@@ -510,8 +512,9 @@ class Talk:
                     reply = dict(ok=False, say=f"It is there, but could not be shared with you ({exc}).")
                 else:
                     place = "It is in front." if self.front else "Windows kept another window in front of it."
-                    reply = dict(ok=not why, say=NOT_GONE.get(why) or f"You are in {self.app} now. {place}")
-                    if why == "none" and self.open_apps:
+                    now = f"You were in {self.app} already." if self.stayed else f"You are in {self.app} now."
+                    reply = dict(ok=not why, say=NOT_GONE.get(why) or f"{now} {place}")
+                    if (why == "none" or not why and self.stayed) and self.open_apps:
                         reply["say"] += " Open now: " + ", ".join(self.open_apps[:40]) + "."
                 writer.write(json.dumps(reply).encode() + b"\n")
                 await writer.drain()

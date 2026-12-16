@@ -267,6 +267,10 @@ def test_the_tool_of_claude_code_needs_the_token_and_gets_words(monkeypatch):
 
         assert await order(token="wrong", name="excel") is None and t.opened == []
         assert (await order(token="right", name="excel"))["say"].startswith("You are in EXCEL now")
+        # Asking for the app it is in means it has the name of another wrong.
+        t.answers["excel"]["open"] = ["Mail", "Excel"]
+        again = await order(token="right", name="excel")
+        assert again["ok"] and again["say"].startswith("You were in EXCEL already") and "Open now: Mail" in again["say"]
         missing = await order(token="right", name="what")
         assert missing["ok"] is False and "Open now: Mail, Excel." in missing["say"]
         door.close()
