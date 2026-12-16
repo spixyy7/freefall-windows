@@ -34,6 +34,16 @@ def default_thinking(model: str) -> dict | None:
     return {"thinkingLevel": "minimal"}
 
 
+def asked_thinking(model: str, effort: str) -> dict | None:
+    """As much thinking as config's reasoning_effort says. A model that does not
+    take it answers HTTP 400, and the request is sent again without."""
+    if effort not in ("low", "medium", "high"):
+        return default_thinking(model)
+    if re.search(r"gemini-[12](?!\d)", model):
+        return {"thinkingBudget": {"low": 1024, "medium": 8192, "high": 24576}[effort]}
+    return {"thinkingLevel": effort}
+
+
 def build_payload(messages: list[Message], images: Sequence[Frame], max_tokens: int, thinking: dict | None) -> dict:
     system = "\n\n".join(m.content for m in messages if m.role == "system")
     contents: list[dict] = []
@@ -134,4 +144,5 @@ class GeminiProvider:
 
 
 def create(model: str, config) -> GeminiProvider:
-    return GeminiProvider(model, config.api_key("gemini"), config.base_url("gemini"))
+    thinking = asked_thinking(model, config.reasoning_effort)
+    return GeminiProvider(model, config.api_key("gemini"), config.base_url("gemini"), thinking)

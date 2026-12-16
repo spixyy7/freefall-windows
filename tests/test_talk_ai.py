@@ -82,9 +82,15 @@ def test_a_model_the_maker_does_not_have_is_said(monkeypatch):
 def test_signing_in_runs_the_makers_own_program_and_then_looks(monkeypatch):
     ran = []
     monkeypatch.setattr(talk_ai.shutil, "which", lambda name: "C:/claude.exe")
-    monkeypatch.setattr(talk_ai.subprocess, "run", lambda argv, **kw: ran.append((argv, kw)) or subprocess.CompletedProcess(argv, 0, b'{"loggedIn": true, "subscriptionType": "max"}'))
+
+    def run(argv, **kw):
+        ran.append((argv, kw))
+        signed = any(a[2] == "login" for a, _ in ran)
+        return subprocess.CompletedProcess(argv, 0, json.dumps({"loggedIn": signed, "subscriptionType": "max"}).encode())
+
+    monkeypatch.setattr(talk_ai.subprocess, "run", run)
     assert talk_ai.sign_in("claude") == {"ok": True, "plan": "max"}
-    assert ran[0][0] == ["C:/claude.exe", "auth", "login"] and ran[0][1]["stdout"] == subprocess.DEVNULL
+    assert [a[2] for a, _ in ran] == ["status", "login", "status"] and ran[1][1]["stdout"] == subprocess.DEVNULL
     assert talk_ai.sign_in("gemini:x") == {"ok": False, "why": "bad-ai"}
 
 
@@ -103,3 +109,24 @@ def test_thinking_effort_reaches_openai():
     from freefall.providers.openai_responses import create
 
     assert create("m", Config(reasoning_effort="high")).effort == "high" and create("m", Config()).effort == ""
+
+
+@pytest.mark.parametrize("effort", ["", "high"])
+def test_thinking_effort_reaches_the_others_in_their_own_words(effort):
+    from freefall.config import Config
+    from freefall.providers import gemini, openrouter, vercel
+    from freefall.providers.base import Message
+
+    cfg, said = Config(reasoning_effort=effort), [Message("user", "hi")]
+    assert gemini.create("gemini-4-flash", cfg).thinking == {"thinkingLevel": effort or "low"}
+    assert gemini.create("gemini-2.5-pro", cfg).thinking == ({"thinkingBudget": 24576} if effort else None)
+    p = openrouter.create("x/y", cfg).payload(said, [], 100)
+    assert p["reasoning"] == ({"effort": "high"} if effort else {"enabled": False}) and "reasoning_effort" not in p
+    p = vercel.create("x/y", cfg).request(said, [], [], 100)
+    assert p.get("reasoning") == ({"effort": "high"} if effort else None) and "reasoning_effort" not in p
+
+
+def test_signing_in_opens_nothing_when_it_is_done_already(monkeypatch):
+    monkeypatch.setattr(talk_ai, "check_claude", lambda access="", key="": {"ok": True, "plan": "max"})
+    monkeypatch.setattr(talk_ai.subprocess, "run", lambda *a, **k: pytest.fail("opened"))
+    assert talk_ai.sign_in("claude")["ok"]

@@ -273,7 +273,8 @@ class Config:
     # OpenAI-compatible servers (openai-compatible, lmstudio, vllm, and
     # ollama with thinking kept on): sent as `reasoning_effort` when set, e.g.
     # "none" to turn thinking off on a server that thinks by default. "" =
-    # not sent. OpenRouter, DeepSeek and Vercel never send it.
+    # not sent. OpenAI, Gemini, OpenRouter and Vercel take low, medium and high
+    # in their own form; DeepSeek never gets it.
     reasoning_effort: str = ""
 
     # storage

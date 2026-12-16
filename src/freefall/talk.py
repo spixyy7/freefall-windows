@@ -479,6 +479,8 @@ class Talk:
             if self.effort:
                 most = self.effort if self.ai.startswith("openai:") and self.effort != "max" else "high"
                 effort = dict(FREEFALL_REASONING_EFFORT=most if self.effort in ("xhigh", "max") else self.effort)
+                # What it thinks counts as output, and the answer has to fit after it.
+                effort["FREEFALL_MAX_TOKENS"] = {"low": "4000", "medium": "10000"}.get(self.effort, "32000")
         env = dict(
             os.environ,
             **effort,

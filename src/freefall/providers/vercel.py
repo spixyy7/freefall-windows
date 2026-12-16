@@ -71,6 +71,8 @@ class VercelProvider(OpenAICompatibleProvider):
         self, messages: list[Message], images: Sequence[Frame], tools: Sequence[ToolSpec], max_tokens: int
     ) -> dict:
         p = self.payload(messages, images, max_tokens)
+        if effort := p.pop("reasoning_effort", ""):
+            p["reasoning"] = {"effort": effort}
         if tools:
             p["tools"] = [
                 {
@@ -132,4 +134,5 @@ class VercelProvider(OpenAICompatibleProvider):
 
 
 def create(model: str, config) -> VercelProvider:
-    return VercelProvider(model, config.api_key("vercel"), config.base_url("vercel") or BASE_URL)
+    url = config.base_url("vercel") or BASE_URL
+    return VercelProvider(model, config.api_key("vercel"), url, reasoning_effort=config.reasoning_effort)

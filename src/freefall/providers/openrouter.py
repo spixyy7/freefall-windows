@@ -21,8 +21,10 @@ class OpenRouterProvider(OpenAICompatibleProvider):
 
     def payload(self, messages: list[Message], images: Sequence[Frame], max_tokens: int) -> dict:
         p = super().payload(messages, images, max_tokens)
-        # Keep latency low: no reasoning tokens unless the model requires them.
-        p["reasoning"] = {"enabled": False}
+        # Keep latency low: no reasoning tokens unless they were asked for or
+        # the model requires them.
+        p.pop("reasoning_effort", None)
+        p["reasoning"] = {"effort": self.reasoning_effort} if self.reasoning_effort else {"enabled": False}
         p["usage"] = {"include": True}
         return p
 
@@ -37,4 +39,5 @@ async def list_models(base_url: str = "https://openrouter.ai/api/v1") -> list[di
 
 
 def create(model: str, config) -> OpenRouterProvider:
-    return OpenRouterProvider(model, config.api_key("openrouter"), config.base_url("openrouter"))
+    key, url = config.api_key("openrouter"), config.base_url("openrouter")
+    return OpenRouterProvider(model, key, url, reasoning_effort=config.reasoning_effort)

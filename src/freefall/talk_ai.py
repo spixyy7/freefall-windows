@@ -231,6 +231,10 @@ def sign_in(ai: str) -> dict:
     and waits for it. Freefall sees neither the password nor what comes back."""
     from .providers import chatgpt
 
+    if ai in (CLAUDE, CHATGPT):
+        now = check_claude("plan") if ai == CLAUDE else check_chatgpt()
+        if now["ok"]:
+            return now
     if ai == CLAUDE:
         exe = shutil.which("claude")
         if not exe:
