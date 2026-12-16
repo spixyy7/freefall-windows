@@ -4,9 +4,10 @@
 //! and a failed window capture means no frame (never a fallback to the
 //! monitor). D3D11 staging readback, then JPEG through WIC.
 //!
-//! Capture sessions stay open between frames, so Windows keeps its yellow
-//! capture border around what is being shared for the whole run: the
-//! system's own live indicator, next to the client's disclosure line.
+//! Capture sessions stay open between frames, and Windows would keep its
+//! yellow border around what is being shared for the whole run. It is turned
+//! off where Windows allows that: the client's disclosure line and whatever
+//! drives the client say that it is looking.
 
 use std::collections::HashMap;
 use std::time::{Duration, Instant};
@@ -139,6 +140,8 @@ impl Stream {
         let pool =
             Direct3D11CaptureFramePool::CreateFreeThreaded(&d3d.winrt, FORMAT, 2, size).map_err(err("frame pool"))?;
         let session = pool.CreateCaptureSession(&item).map_err(err("session"))?;
+        // Before Windows 11 there is no such switch, and the border stays.
+        let _ = session.SetIsBorderRequired(false);
         session.StartCapture().map_err(err("start"))?;
         Ok(Stream {
             pool,
