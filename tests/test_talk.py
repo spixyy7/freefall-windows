@@ -251,6 +251,22 @@ def test_a_planner_changes_apps_by_its_closing_note(monkeypatch):
     asyncio.run(go())
 
 
+def test_an_app_closed_under_a_request_is_named_as_the_reason(said):
+    class Refused(Mind):
+        async def ask(self, text):
+            raise ValueError("no app is connected: the user stopped Freefall or closed the app")
+
+    async def go():
+        t = Going({})
+        t.mind, t.client = Refused(), None
+        await t.ask("write it")
+        t.client = object()
+        await t.ask("write it")
+
+    asyncio.run(go())
+    assert [e["why"].split(":")[0] for e in said] == ["app", "no app is connected"]
+
+
 def test_the_tool_of_claude_code_needs_the_token_and_gets_words(monkeypatch):
     async def go():
         t = Going({"excel": dict(ok=True, app="EXCEL")})

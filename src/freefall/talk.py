@@ -590,7 +590,10 @@ class Talk:
         except asyncio.CancelledError:
             raise
         except Exception as exc:
-            say("failed", why=" ".join(str(exc).split())[:300] or type(exc).__name__)
+            why = " ".join(str(exc).split())[:300] or type(exc).__name__
+            # The tools refuse because the app they were for is gone.
+            closed = isinstance(exc, ValueError) and self.client is None
+            say("failed", why="app" if closed else why)
 
     async def halt(self) -> None:
         """Nothing more is done: the brain first (it holds the app), then the AI."""
