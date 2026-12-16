@@ -28,12 +28,22 @@ def test_a_question_reads_like_a_sentence():
 def test_the_guide_names_the_limits_and_the_language():
     lim = limits.parse(json.dumps({"type": False, "pictures": False, "pay": "never", "send": "ask"}))
     text = talk.guide("Mail", lim, "Serbian")
-    assert "one app on this Windows PC, Mail," in text and "in Serbian" in text
+    assert "one app at a time on this Windows PC" in text and "It is Mail;" in text and "in Serbian" in text
+    assert "freefall_use_app" not in text and "Nothing else of the screen" in text
     assert limits._SAYS["type"] in text and limits._SAYS["pay"] in text and "asks the user in a window" in text
     assert "no picture" in text and "{" not in text.replace("{}", "")
 
 
-@pytest.mark.parametrize("bad", [{}, {"app": "x", "ai": "a b"}, {"app": "x", "ai": "claude", "model": "x; rm"}])
+def test_the_guide_says_what_else_it_sees_and_where_else_it_may_go():
+    text = talk.guide("Mail", limits.parse("{}"), switch=True, whole=True)
+    assert "You start in Mail" in text and "whole screen" in text and "Black areas" in text
+    assert "freefall_use_app(name) goes to another app" in text and "{" not in text
+    assert "Start with freefall_use_app" in talk.guide("", limits.parse("{}"), switch=True)
+    blind = limits.parse(json.dumps({"pictures": False}))
+    assert "whole screen" not in talk.guide("Mail", blind, whole=True)
+
+
+@pytest.mark.parametrize("bad", [{"app": "x", "effort": "huge"}, {"app": ""}, {"app": "x", "never": "KeePass"}, {"app": "x", "ai": "a b"}, {"app": "x", "ai": "claude", "model": "x; rm"}])
 def test_a_setup_that_makes_no_sense_is_refused(bad):
     with pytest.raises(ValueError):
         talk.Talk(bad)
@@ -50,7 +60,7 @@ class Hands:
 
     async def call(self, op, **args):
         self.calls.append((op, args))
-        return {}
+        return {"elements": ["#1 button"]} if op == "observe" else {}
 
 
 class Mind:
@@ -84,6 +94,7 @@ def drive(t, *orders, pause=0.05):
 def t():
     t = talk.Talk({"app": "Mail"})
     t.hands, t.mind = Hands(), Mind()
+    t.client = object()
     return t
 
 
@@ -178,3 +189,98 @@ def test_tidy_takes_only_the_files_of_dead_brains(tmp_path):
         talk.tidy(tmp_path)
         assert [p.exists() for p in paths] == [True, False, True]
         assert fresh.exists()
+
+
+class Going(talk.Talk):
+    """Apps open at once; the host answers as `answers` says."""
+
+    def __init__(self, answers, app="Mail", **setup):
+        super().__init__({"app": app, "switch": True, **setup})
+        self.hands, self.answers, self.opened = Hands(), answers, []
+        self.client = object() if app else None
+
+    async def end_client(self):
+        self.client = None
+
+    async def start_client(self):
+        self.client = object()
+        self.opened.append(self.app)
+
+    def reply(self, event, **data):
+        if event == "app":
+            got = self.answers.get(data["name"], dict(ok=False, why="none", open=["Mail", "Excel"]))
+            asyncio.get_running_loop().call_soon(self.asked[data["id"]].set_result, got)
+
+
+def test_going_to_another_app_takes_the_request_along(monkeypatch):
+    async def go():
+        t = Going({"excel": dict(ok=True, app="EXCEL.exe"), "vault": dict(ok=False, why="blocked")})
+        monkeypatch.setattr(talk, "say", t.reply)
+        t.request = "add it up in excel"
+        assert await t.use_app("excel") == "" and t.opened == ["EXCEL"]
+        assert t.hands.calls[-1] == ("request", {"text": "add it up in excel"})
+        assert await t.use_app("excel") == "" and t.opened == ["EXCEL"], "already there"
+        assert await t.use_app("vault") == "blocked" and t.app == "EXCEL"
+        assert await t.use_app("nothing") == "none" and t.open_apps == ["Mail", "Excel"]
+        assert not t.asked
+
+    asyncio.run(go())
+
+
+def test_a_planner_changes_apps_by_its_closing_note(monkeypatch):
+    async def go():
+        t = Going({"Excel": dict(ok=True, app="EXCEL"), "open excel": dict(ok=True, app="EXCEL")})
+        monkeypatch.setattr(talk, "say", t.reply)
+        mind = talk.Planner(t.hands, "", t)
+        notes, plans = iter(['USE_APP: "Excel".', "The total is 5."]), []
+
+        async def plan(text):
+            plans.append(text)
+            return next(notes)
+
+        mind.plan = plan
+        assert await mind.ask("add it up") == "The total is 5."
+        assert "You are in Mail" in plans[0] and "You came to EXCEL for this" in plans[1]
+        # No app to begin with: the request itself says which one.
+        t.app, t.client, notes = "", None, iter(["It is open."])
+        assert await mind.ask("open excel") == "It is open." and t.opened == ["EXCEL", "EXCEL"]
+        notes = iter(["USE_APP: vault"])
+        with pytest.raises(RuntimeError, match="^go-none$"):
+            await mind.ask("now the vault")
+
+    asyncio.run(go())
+
+
+def test_the_tool_of_claude_code_needs_the_token_and_gets_words(monkeypatch):
+    async def go():
+        t = Going({"excel": dict(ok=True, app="EXCEL")})
+        monkeypatch.setattr(talk, "say", t.reply)
+        t.token = "right"
+        door = await asyncio.start_server(t.serve_tool, "127.0.0.1", 0)
+
+        async def order(**o):
+            r, w = await asyncio.open_connection(*door.sockets[0].getsockname())
+            w.write(json.dumps(o).encode() + b"\n")
+            got = await r.read()
+            w.close()
+            return json.loads(got) if got else None
+
+        assert await order(token="wrong", name="excel") is None and t.opened == []
+        assert (await order(token="right", name="excel"))["say"].startswith("You are in EXCEL now")
+        missing = await order(token="right", name="what")
+        assert missing["ok"] is False and "Open now: Mail, Excel." in missing["say"]
+        door.close()
+
+    asyncio.run(go())
+
+
+def test_stopping_answers_the_question_where_to_go(said):
+    async def go():
+        t = Going({})
+        t.mind = Mind()
+        going = asyncio.create_task(t.use_app("excel"))
+        await asyncio.sleep(0.01)
+        await t.halt()
+        assert await going == "stopped" and t.opened == []
+
+    asyncio.run(go())

@@ -47,6 +47,30 @@ impl CaptureScope {
     }
 }
 
+/// Which programs stay hidden when the whole screen is shared with one app
+/// bound (`--whole`). Names are executable names without ".exe".
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Veil {
+    /// Always hidden.
+    pub never: Vec<String>,
+    /// When set, everything else is hidden too.
+    pub only: Option<Vec<String>>,
+}
+
+impl Veil {
+    /// A program whose name cannot be read is hidden: it may be a listed one.
+    pub fn hides(&self, program: Option<&str>) -> bool {
+        let Some(p) = program else { return true };
+        let bare = |s: &str| {
+            let s = s.trim().to_lowercase();
+            s.strip_suffix(".exe").map(str::to_string).unwrap_or(s)
+        };
+        let p = bare(p);
+        let listed = |l: &[String]| l.iter().any(|n| bare(n) == p);
+        listed(&self.never) || self.only.as_ref().is_some_and(|o| !listed(o))
+    }
+}
+
 /// A top-level window as the OS lists it, rect in global points.
 #[derive(Debug, Clone, PartialEq)]
 pub struct WindowInfo {

@@ -46,6 +46,9 @@ pub struct RawWindow {
     /// DWMWA_EXTENDED_FRAME_BOUNDS: `[left, top, right, bottom]` in physical
     /// pixels, without the invisible resize borders.
     pub bounds: [i32; 4],
+    /// What is under it may show through: layered, click-through, topmost
+    /// (overlays), composed without a surface of its own, or cut to a shape.
+    pub see_through: bool,
     /// GetClassNameW.
     pub class: String,
     /// A Store app frame's child windows as (class, pid, hwnd); empty otherwise.
@@ -127,6 +130,41 @@ pub fn window_infos(raws: &[RawWindow], start_time: &dyn Fn(u32) -> Option<u64>)
         .collect()
 }
 
+/// Rounded corners and borders let a few pixels of what is below through.
+const EDGE: i32 = 10;
+
+fn minus(a: [i32; 4], b: [i32; 4]) -> Vec<[i32; 4]> {
+    let (l, t, r, d) = (a[0].max(b[0]), a[1].max(b[1]), a[2].min(b[2]), a[3].min(b[3]));
+    if l >= r || t >= d {
+        return vec![a];
+    }
+    [[a[0], a[1], a[2], t], [a[0], d, a[2], a[3]], [a[0], t, l, d], [r, t, a[2], d]]
+        .into_iter()
+        .filter(|p| p[0] < p[2] && p[1] < p[3])
+        .collect()
+}
+
+/// The parts of the screen where a hidden window may show, `[left, top,
+/// right, bottom]`. A window above it covers it only when it is surely solid;
+/// in doubt the part counts as showing.
+pub fn showing(raws: &[RawWindow], hidden: &dyn Fn(&RawWindow) -> bool) -> Vec<[i32; 4]> {
+    let mut covers: Vec<[i32; 4]> = Vec::new();
+    let mut out = Vec::new();
+    for w in raws.iter().filter(|w| w.on_screen()) {
+        if hidden(w) {
+            let mut parts = vec![w.bounds];
+            for c in &covers {
+                parts = parts.into_iter().flat_map(|p| minus(p, *c)).collect();
+            }
+            out.extend(parts);
+        } else if !w.see_through {
+            let [l, t, r, b] = w.bounds;
+            covers.push([l + EDGE, t + EDGE, r - EDGE, b - EDGE]);
+        }
+    }
+    out
+}
+
 /// The target's windows to capture in Private mode, bottom first (paint
 /// order), so where two of its windows overlap the upper one wins.
 pub fn paint_order(windows: &[(isize, WindowInfo)], binding: TargetBinding) -> Vec<(isize, [f64; 4])> {
@@ -188,6 +226,37 @@ mod tests {
             bounds,
             ..Default::default()
         }
+    }
+
+    fn area(parts: &[[i32; 4]]) -> i32 {
+        parts.iter().map(|p| (p[2] - p[0]) * (p[3] - p[1])).sum()
+    }
+
+    #[test]
+    fn a_hidden_window_is_blacked_out_where_it_may_show() {
+        let (safe, page) = (raw(1, 7, [100, 100, 500, 400]), raw(2, 8, [300, 0, 900, 900]));
+        let hidden = |w: &RawWindow| w.pid == 7;
+        // On top of everything: all of it.
+        assert_eq!(showing(&[safe.clone(), page.clone()], &hidden), vec![[100, 100, 500, 400]]);
+        // Half under a solid window: the part that sticks out, and its edge.
+        let parts = showing(&[page.clone(), safe.clone()], &hidden);
+        assert_eq!(parts, vec![[100, 100, 310, 400]]);
+        // Fully covered: nothing to black out.
+        let wall = raw(3, 8, [0, 0, 1000, 1000]);
+        assert!(showing(&[wall.clone(), safe.clone()], &hidden).is_empty());
+        // The same window, but things may show through it.
+        let glass = RawWindow { see_through: true, ..wall };
+        assert_eq!(area(&showing(&[glass, safe.clone()], &hidden)), 400 * 300);
+        // Minimized, or on another desktop: not on the screen at all.
+        let away = RawWindow { iconic: true, ..safe };
+        assert!(showing(&[away, page], &hidden).is_empty());
+    }
+
+    #[test]
+    fn a_hole_in_the_middle_leaves_the_frame_around_it() {
+        let parts = minus([0, 0, 100, 100], [20, 20, 80, 80]);
+        assert_eq!(area(&parts), 100 * 100 - 60 * 60);
+        assert_eq!(minus([0, 0, 10, 10], [50, 50, 60, 60]), vec![[0, 0, 10, 10]]);
     }
 
     #[test]

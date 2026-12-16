@@ -38,6 +38,7 @@ pub const CLIENT_NAME: &str = "freefall-windows/0.1";
 /// Shown before the first frame: what is shared, with whom, and how to stop.
 pub fn disclosure(a: &Args) -> String {
     let what = match &a.private {
+        Some(name) if a.whole.is_some() => format!("the display {name} is on, without the programs you hide"),
         Some(name) => format!("only the windows of {name} (Private mode)"),
         None => "your full screen (display 1)".into(),
     };
@@ -76,7 +77,7 @@ pub fn main() -> i32 {
 fn real(a: &Args, output: impl FnMut(String)) -> Result<(), String> {
     win::init()?;
     let target = a.private.as_deref().map(win::find_target).transpose()?;
-    let backends = win::backends(target, a.mode == freefall_client_core::protocol::Mode::Background)?;
+    let backends = win::backends(target, a.mode == freefall_client_core::protocol::Mode::Background, a.whole.clone())?;
     let monitor = win::monitor::Monitor::start()?;
     let hooks = RunHooks {
         // Unused without --private (full screen binds nothing).
@@ -111,6 +112,8 @@ mod tests {
         );
         let private = runner::parse_args(&["--private".to_string(), "notepad".to_string()]).unwrap();
         assert!(disclosure(&private).contains("only the windows of notepad"));
+        let whole = ["--private", "notepad", "--whole"].map(str::to_string);
+        assert!(disclosure(&runner::parse_args(&whole).unwrap()).contains("the display notepad is on"));
     }
 
     #[test]

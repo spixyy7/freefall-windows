@@ -109,6 +109,8 @@ class Bridge:
         if os.environ.get("FREEFALL_MCP_APP_ONLY"):
             # Whoever started this server shared one app. Without it, the
             # local session below would show the caller the whole screen.
+            if os.environ.get("FREEFALL_TALK"):
+                raise ValueError("no app is open to you now: call freefall_use_app with the one the user wants")
             raise ValueError("no app is connected: the user stopped Freefall or closed the app")
         if not self.local:
             self.local = Session(load_config())
@@ -136,13 +138,34 @@ def build(bridge=None, host="127.0.0.1", port=8766, *, http=False):
         lifespan=None if http else lifespan,
     )
 
+    def seen(data):
+        jpeg = data.pop("jpeg", None)  # none when the user shares no pictures
+        text = [TextContent(type="text", text=json.dumps(data))]
+        return [*text, ImageContent(type="image", data=jpeg, mimeType="image/jpeg")] if jpeg else text
+
     @m.tool()
     async def freefall_observe():
         """Return the latest JPEG, frame sequence, mode, label and task states."""
-        data = await bridge.call("observe")
-        jpeg = data.pop("jpeg", None)  # none when the user shares no pictures
-        seen = [TextContent(type="text", text=json.dumps(data))]
-        return [*seen, ImageContent(type="image", data=jpeg, mimeType="image/jpeg")] if jpeg else seen
+        return seen(await bridge.call("observe"))
+
+    if talk := os.environ.get("FREEFALL_TALK"):  # `freefall talk` started this server
+
+        @m.tool()
+        async def freefall_use_app(name: str):
+            """Go to another app: bring it to the front, or open it when it is not running.
+            The name as the user said it; a near match is found. Returns what is in the app,
+            like freefall_observe, and from then on every line acts there."""
+            port, token = talk.split(":")
+            reader, writer = await asyncio.open_connection("127.0.0.1", int(port))
+            try:
+                writer.write(json.dumps(dict(token=token, name=name)).encode() + b"\n")
+                await writer.drain()
+                answer = json.loads(await reader.readline() or b"{}")
+            finally:
+                writer.close()
+            if not answer.get("ok"):
+                raise ValueError(answer.get("say") or "that did not work")
+            return [TextContent(type="text", text=answer["say"]), *seen(await bridge.call("observe"))]
 
     @m.tool()
     async def freefall_run_task(

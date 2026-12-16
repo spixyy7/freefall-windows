@@ -6,6 +6,7 @@ use std::ffi::c_void;
 
 use freefall_client_core::privacy::{ProcessProbe, WindowInfo};
 use windows::Win32::Foundation::{CloseHandle, FILETIME, HANDLE, HWND, LPARAM, RECT, WAIT_TIMEOUT};
+use windows::Win32::Graphics::Gdi::{GetWindowRgnBox, RGN_ERROR};
 use windows::Win32::Graphics::Dwm::{DWMWA_CLOAKED, DWMWA_EXTENDED_FRAME_BOUNDS, DwmGetWindowAttribute};
 use windows::Win32::System::Threading::{
     GetProcessTimes, OpenProcess, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE,
@@ -13,7 +14,8 @@ use windows::Win32::System::Threading::{
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     EnumChildWindows, EnumWindows, GWL_EXSTYLE, GetClassNameW, GetWindowLongPtrW, GetWindowRect,
-    GetWindowThreadProcessId, IsIconic, IsWindowVisible, WS_EX_APPWINDOW, WS_EX_TOOLWINDOW,
+    GetWindowThreadProcessId, IsIconic, IsWindowVisible, WS_EX_APPWINDOW, WS_EX_LAYERED, WS_EX_NOREDIRECTIONBITMAP,
+    WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT,
 };
 use windows::core::{BOOL, PWSTR};
 
@@ -172,6 +174,16 @@ fn raw_window(h: HWND) -> RawWindow {
             let _ = GetWindowRect(h, &mut r);
         }
         let ex = GetWindowLongPtrW(h, GWL_EXSTYLE) as u32;
+        // A window cut to a shape is only as big as the shape.
+        let (mut cut, mut whole) = (RECT::default(), RECT::default());
+        let shaped = GetWindowRgnBox(h, &mut cut) != RGN_ERROR && GetWindowRect(h, &mut whole).is_ok();
+        if shaped {
+            r.left = r.left.max(whole.left + cut.left);
+            r.top = r.top.max(whole.top + cut.top);
+            r.right = r.right.min(whole.left + cut.right);
+            r.bottom = r.bottom.min(whole.top + cut.bottom);
+        }
+        let loose = WS_EX_LAYERED.0 | WS_EX_TRANSPARENT.0 | WS_EX_NOREDIRECTIONBITMAP.0 | WS_EX_TOPMOST.0;
         let class = class_name(h);
         let pid = pid_of(h);
         RawWindow {
@@ -185,6 +197,7 @@ fn raw_window(h: HWND) -> RawWindow {
             iconic: IsIconic(h).as_bool(),
             tool: ex & WS_EX_TOOLWINDOW.0 != 0 && ex & WS_EX_APPWINDOW.0 == 0,
             bounds: [r.left, r.top, r.right, r.bottom],
+            see_through: shaped || ex & loose != 0,
         }
     }
 }

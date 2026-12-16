@@ -3,7 +3,7 @@
 //! ```text
 //! freefall-windows --fake [--brain ws://127.0.0.1:8765/v1/session] [--text "..."]
 //!                  [--mode dry-run|background|drive] [--private NAME] [--seconds N]
-//!                  [--stay [--ask]]
+//!                  [--stay [--ask]] [--whole [--never "A|B"] [--only "A|B"]]
 //! ```
 //!
 //! Dry-run is the default. `--fake` uses the fake backends (fixture frame,
@@ -19,7 +19,7 @@ use std::time::{Duration, Instant};
 
 use crate::backend::Backends;
 use crate::fakes;
-use crate::privacy::{CaptureScope, TargetBinding, private_display};
+use crate::privacy::{CaptureScope, TargetBinding, Veil, private_display};
 use crate::protocol::{BrainEvent, DEFAULT_BRAIN_URL, Mode};
 use crate::safety::ConfirmPolicy;
 use crate::session::{Client, ClientConfig, UserMonitor};
@@ -38,6 +38,13 @@ pub struct Args {
     pub stay: bool,
     /// Confirmations go to the program that started the client.
     pub ask: bool,
+    /// With `--private`: the picture holds the whole display, without the
+    /// programs named here. Commands still reach only the private app.
+    pub whole: Option<Veil>,
+}
+
+fn names(list: &str) -> Vec<String> {
+    list.split('|').map(str::trim).filter(|n| !n.is_empty()).map(str::to_string).collect()
 }
 
 pub fn parse_args(args: &[String]) -> Result<Args, String> {
@@ -50,7 +57,9 @@ pub fn parse_args(args: &[String]) -> Result<Args, String> {
         seconds: 30,
         stay: false,
         ask: false,
+        whole: None,
     };
+    let mut veil = Veil::default();
     let mut it = args.iter();
     while let Some(flag) = it.next() {
         let mut value = || it.next().cloned().ok_or(format!("{flag} needs a value"));
@@ -63,6 +72,9 @@ pub fn parse_args(args: &[String]) -> Result<Args, String> {
             "--fake" => a.fake = true,
             "--stay" => a.stay = true,
             "--ask" => a.ask = true,
+            "--whole" => a.whole = Some(Veil::default()),
+            "--never" => veil.never = names(&value()?),
+            "--only" => veil.only = Some(names(&value()?)),
             "--help" | "-h" => return Err(USAGE.into()),
             other => return Err(format!("unknown argument {other}\n{USAGE}")),
         }
@@ -87,10 +99,18 @@ pub fn parse_args(args: &[String]) -> Result<Args, String> {
     if a.ask && !a.stay {
         return Err("--ask goes with --stay".into());
     }
+    if a.whole.is_some() {
+        if a.private.is_none() {
+            return Err("--whole goes with --private NAME, the app it acts in".into());
+        }
+        a.whole = Some(veil);
+    } else if veil != Veil::default() {
+        return Err("--never and --only go with --whole".into());
+    }
     Ok(a)
 }
 
-pub const USAGE: &str = "usage: --fake [--brain URL] [--text TEXT] [--mode dry-run|background|guide] [--private NAME] [--seconds N] [--stay [--ask]]";
+pub const USAGE: &str = "usage: --fake [--brain URL] [--text TEXT] [--mode dry-run|background|guide] [--private NAME] [--seconds N] [--stay [--ask]] [--whole [--never \"A|B\"] [--only \"A|B\"]]";
 
 /// The fake app instance `--private` binds to in fake runs.
 pub const FAKE_TARGET: TargetBinding = TargetBinding {
@@ -190,6 +210,7 @@ pub fn run_with_output(
     if a.ask {
         cfg.confirm = ConfirmPolicy::Ask;
     }
+    cfg.whole = a.whole.is_some();
     if let Some(name) = &a.private {
         // Select once. Capture still checks the bound instance on every frame.
         let display = if cfg.platform.as_deref() == Some("windows") {
@@ -485,6 +506,21 @@ mod tests {
         for line in ["", "yes", "Yes k1", "k1 yes", "ok k1"] {
             assert_eq!(parse_answer(line), None, "{line:?}");
         }
+    }
+
+    #[test]
+    fn the_whole_screen_goes_with_an_app_and_a_list_of_what_stays_hidden() {
+        let a = parse_args(&s(&["--private", "Excel", "--whole", "--never", "KeePass|Signal.exe", "--only", "Excel| "])).unwrap();
+        let veil = a.whole.unwrap();
+        assert_eq!(veil.only, Some(vec!["Excel".to_string()]));
+        for (program, hidden) in [(Some("keepass.exe"), true), (Some("signal"), true), (Some("EXCEL.EXE"), false)] {
+            assert_eq!(veil.hides(program), hidden, "{program:?}");
+        }
+        assert!(veil.hides(Some("chrome.exe")), "not one of the listed ones");
+        assert!(veil.hides(None), "a program nobody can name");
+        assert!(!Veil::default().hides(Some("chrome.exe")));
+        assert!(parse_args(&s(&["--whole"])).is_err(), "no app to act in");
+        assert!(parse_args(&s(&["--private", "Excel", "--never", "KeePass"])).is_err(), "would hide nothing");
     }
 
     #[test]

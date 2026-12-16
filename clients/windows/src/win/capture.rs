@@ -12,7 +12,7 @@ use std::collections::HashMap;
 use std::time::{Duration, Instant};
 
 use freefall_client_core::backend::{Capture, Frame};
-use freefall_client_core::privacy::{CapturePlan, TargetBinding, WindowInfo};
+use freefall_client_core::privacy::{CapturePlan, TargetBinding, Veil, WindowInfo};
 use freefall_client_core::protocol::DisplayInfo;
 use windows::Graphics::Capture::{Direct3D11CaptureFramePool, GraphicsCaptureItem, GraphicsCaptureSession};
 use windows::Graphics::DirectX::Direct3D11::IDirect3DDevice;
@@ -251,10 +251,15 @@ pub struct WinCapture {
     streams: HashMap<isize, Stream>,
     /// Private mode: the bound app instance. None: full screen only.
     target: Option<TargetBinding>,
+    /// The whole display is shared around the bound app, without these programs.
+    veil: Option<Veil>,
 }
 
+/// How far the picture may lag behind the list of windows.
+const SETTLE: Duration = Duration::from_millis(50);
+
 impl WinCapture {
-    pub fn new(target: Option<TargetBinding>) -> Result<WinCapture, String> {
+    pub fn new(target: Option<TargetBinding>, veil: Option<Veil>) -> Result<WinCapture, String> {
         if !GraphicsCaptureSession::IsSupported().unwrap_or(false) {
             return Err("capture: Windows.Graphics.Capture is not supported here (Windows 10 1903 or later)".into());
         }
@@ -268,7 +273,27 @@ impl WinCapture {
             monitors,
             streams: HashMap::new(),
             target,
+            veil,
         })
+    }
+
+    /// Where a hidden program may show on the screen now.
+    fn hidden_parts(veil: &Veil) -> Vec<[i32; 4]> {
+        let mut programs: HashMap<u32, Option<String>> = HashMap::new();
+        let raws = probe::raw_windows();
+        let hidden: Vec<isize> = raws
+            .iter()
+            .filter(|w| w.on_screen())
+            .filter(|w| {
+                let (pid, _) = winlist::owner(w);
+                let name = programs.entry(pid).or_insert_with(|| {
+                    probe::image_path(pid).map(|p| p.rsplit(['\\', '/']).next().unwrap_or(&p).to_string())
+                });
+                veil.hides(name.as_deref())
+            })
+            .map(|w| w.hwnd)
+            .collect();
+        winlist::showing(&raws, &|w| hidden.contains(&w.hwnd))
     }
 
     fn interop() -> Result<IGraphicsCaptureItemInterop, String> {
@@ -378,6 +403,21 @@ impl Capture for WinCapture {
     }
 
     fn grab(&mut self, display: u32, plan: &CapturePlan) -> Result<Frame, String> {
+        if let Some(veil) = self.veil.clone() {
+            // The whole display around the bound app. What the user hides is
+            // looked up before and after the picture is taken: a window that
+            // moves meanwhile is black in both places.
+            let owner = self.target.ok_or("capture: a shared screen without a bound app")?;
+            let mut parts = Self::hidden_parts(&veil);
+            std::thread::sleep(SETTLE);
+            let (img, rect) = self.monitor_stream(display)?;
+            let mut img = frame::crop(img, [rect[0] as f64, rect[1] as f64], plan.region)?;
+            parts.extend(Self::hidden_parts(&veil));
+            for part in parts {
+                img.black_out([plan.region[0], plan.region[1]], part);
+            }
+            return self.encode(img, Some(owner));
+        }
         let Some(keep) = &plan.keep else {
             // Full screen: the monitor, cropped to the plan's region.
             let (img, rect) = self.monitor_stream(display)?;

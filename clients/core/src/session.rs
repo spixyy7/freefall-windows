@@ -31,6 +31,10 @@ pub struct ClientConfig {
     /// `platform` in session.create (macos, windows, linux): the brain plans
     /// ctrl shortcuts on Windows and Linux. From the client name by default.
     pub platform: Option<String>,
+    /// Private mode with the whole display in the picture: the user lets the
+    /// model see everything around the bound app. Input and element tables
+    /// stay with that app; the backend blacks out what the user hides.
+    pub whole: bool,
 }
 
 impl ClientConfig {
@@ -42,6 +46,7 @@ impl ClientConfig {
             drive_consent: false,
             confirm: ConfirmPolicy::Deny,
             platform: platform_of(client_name).map(str::to_string),
+            whole: false,
         }
     }
 }
@@ -239,7 +244,9 @@ impl<T: Transport> Client<T> {
         let display = self.cfg.scope.display();
         let bounds = self.b.capture.display_bounds(display).ok_or("unknown display")?;
         let windows = self.b.capture.windows();
-        let plan = match privacy::plan_capture(&self.cfg.scope, bounds, &windows) {
+        let everything = CaptureScope::FullScreen { display };
+        let shown = if self.cfg.whole { &everything } else { &self.cfg.scope };
+        let plan = match privacy::plan_capture(shown, bounds, &windows) {
             Ok(p) => p,
             Err(why) => {
                 self.log.push(format!("no frame: {why:?}"));

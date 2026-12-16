@@ -83,6 +83,22 @@ pub struct Layer<'a> {
     pub keep: [f64; 4],
 }
 
+impl Bgra {
+    /// Paint `[left, top, right, bottom]` (global pixels) black in an image
+    /// whose top left pixel is `origin`. Parts outside the image are skipped.
+    pub fn black_out(&mut self, origin: [f64; 2], part: [i32; 4]) {
+        let clip = |v: i32, o: f64, max: u32| (v as i64 - o.round() as i64).clamp(0, max as i64) as usize;
+        let (l, r) = (clip(part[0], origin[0], self.width), clip(part[2], origin[0], self.width));
+        let (t, b) = (clip(part[1], origin[1], self.height), clip(part[3], origin[1], self.height));
+        for row in t..b {
+            let at = row * self.width as usize;
+            for px in self.data[(at + l) * 4..(at + r.max(l)) * 4].chunks_exact_mut(4) {
+                px.copy_from_slice(&[0, 0, 0, 255]);
+            }
+        }
+    }
+}
+
 /// Private mode: a black frame of `region`, with each layer's own pixels
 /// painted inside its `keep` rect, bottom layer first. Pixels from anything
 /// but these per-window captures never enter it.
