@@ -118,7 +118,7 @@ class Bridge:
 
 
 def talk_tools() -> list[str]:
-    """What `freefall talk` offers on top, when it started this server: app, memory."""
+    """What `freefall talk` offers on top, when it started this server: app, memory, volume."""
     return os.environ.get("FREEFALL_TALK_TOOLS", "").split(",") if os.environ.get("FREEFALL_TALK") else []
 
 
@@ -177,6 +177,15 @@ def build(bridge=None, host="127.0.0.1", port=8766, *, http=False):
             like freefall_observe, and from then on every line acts there."""
             said = await ask_talk(name=name)
             return [TextContent(type="text", text=said), *seen(await bridge.call("observe"))]
+
+    if "volume" in talk_tools():
+
+        @m.tool()
+        async def freefall_volume(to: int | None = None, by: int = 0, mute: bool | None = None) -> str:
+            """The sound volume of the whole computer, only when the user asks about it. `to` sets a
+            percent, `by` moves it (10 louder, -10 quieter), `mute` mutes or unmutes. With none of
+            them it only says what the volume is."""
+            return await ask_talk(volume=dict(to=to, by=by, mute=mute))
 
     if "memory" in talk_tools():
 

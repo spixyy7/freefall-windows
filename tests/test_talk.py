@@ -399,6 +399,51 @@ def test_an_ai_that_only_plans_keeps_notes_in_its_last_words(said):
     asyncio.run(go())
 
 
+def test_the_volume_is_changed_without_a_window(monkeypatch, said):
+    from freefall import sound
+
+    heard = []
+
+    def change(to=None, by=0, mute=None):
+        heard.append((to, by, mute))
+        return 40, bool(mute)
+
+    monkeypatch.setattr(sound, "there", lambda: True)
+    monkeypatch.setattr(sound, "change", change)
+    assert "freefall_volume" in talk.guide("Mail", limits.parse("{}"))
+    notes = iter(["It is louder. VOLUME: +10", "Done. VOLUME: 40%.", "Muted. VOLUME: mute", "I wrote it.", "VOLUME: -5"])
+
+    class Plans(talk.Planner):
+        async def plan(self, text):
+            return next(notes)
+
+    async def go():
+        t = talk.Talk({"app": "Mail", "ai": "chatgpt"})
+        mind = Plans(None, talk=t)
+        assert [await mind.ask("x") for _ in range(5)] == ["It is louder. 40%", "Done. 40%", "Muted.", "I wrote it.", "40%"]
+        assert heard == [(None, 10, None), (40, 0, None), (None, 0, True), (None, -5, None)]
+        # Claude Code asks for it through the door, also with no app open.
+        t.token, t.app = "right", ""
+        door = await asyncio.start_server(t.serve_tool, "127.0.0.1", 0)
+
+        async def order(**o):
+            r, w = await asyncio.open_connection(*door.sockets[0].getsockname())
+            w.write(json.dumps(dict(token="right", **o)).encode() + b"\n")
+            got = json.loads(await r.read())
+            w.close()
+            return got
+
+        assert await order(volume=dict(by=10)) == dict(ok=True, say="The volume is 40% now.")
+        assert (await order(volume=dict(mute=True)))["say"].endswith("and muted.")
+        monkeypatch.setattr(sound, "change", lambda *a: (_ for _ in ()).throw(OSError("no device")))
+        assert (await order(volume=dict(by=10)))["ok"] is False
+        door.close()
+
+    asyncio.run(go())
+    # Looking is not doing: the pill says so only when something changes.
+    assert [e["event"] for e in said] == ["doing"] * 7
+
+
 def test_the_tool_server_offers_only_what_the_session_has(monkeypatch):
     from freefall import mcp
 
