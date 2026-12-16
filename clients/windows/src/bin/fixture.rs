@@ -134,6 +134,9 @@ mod app {
                 Some(instance.into()),
                 None,
             )?;
+            // The first argument names the button: "Send" for a test of the questions.
+            let name = std::env::args().nth(1).unwrap_or_else(|| "Press me".into());
+            let button: Vec<u16> = name.encode_utf16().chain([0]).collect();
             child(hwnd, w!("STATIC"), w!("Name"), 0, 100, [12, 16, 80, 20])?;
             child(
                 hwnd,
@@ -156,7 +159,7 @@ mod app {
             child(
                 hwnd,
                 w!("BUTTON"),
-                w!("Press me"),
+                PCWSTR(button.as_ptr()),
                 WS_TABSTOP.0 | BS_PUSHBUTTON as u32,
                 BUTTON_ID,
                 [100, 110, 140, 34],

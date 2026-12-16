@@ -33,7 +33,7 @@ from ..decide import Question, get_decider
 from ..providers import get_provider
 from ..redact import error_text, redact
 from ..safety.acting import AgentActing, LockUnavailable
-from ..safety import egress
+from ..safety import egress, limits
 from ..safety.gate import TypedLine
 from ..tasks import TaskStore
 from ..tasks.routines import Recording
@@ -277,6 +277,13 @@ class Session:
         # display.
         self.capture_mode = "screen"
         self.confirmations = getattr(cfg, "confirmations", True)
+        # What the user lets any agent of this brain do and see
+        # (FREEFALL_LIMITS, safety/limits.py); None: no limits of their own.
+        self.limits = limits.from_env()
+        # What the user asked the agent behind `act`, in their words (op
+        # "request"), and why the last line was refused, if one was.
+        self.request_text = ""
+        self.refused = None
         # True when this session presented the owner token of the app that
         # started the brain (Hub.is_owner, public #958). Only the owner may
         # loosen the brain's own settings; others can only tighten them.
@@ -835,11 +842,16 @@ class Session:
                 decision = get_decider(decider or cfg.decider, cfg)
             except Exception:
                 decision = None  # no key yet: the gate's offline checker answers
+        planner = model or get_provider(provider or cfg.provider, cfg)
+        blind = self.limits is not None and not self.limits.pictures
+        if blind:
+            planner = limits.NoPictures(planner)
+            decision = decision and limits.NoPictures(decision)
         sink = WireSink(self, scripted=planning and scripted(provider or cfg.provider))
         sink.held.keys = list(self.state.get("held", []))
         guide = self.mode == "guide"
         b = SessionBrain(
-            provider=model or get_provider(provider or cfg.provider, cfg),
+            provider=planner,
             decider=decision,
             ring=self.ring,
             executor=sink,
@@ -847,7 +859,8 @@ class Session:
             tasks=self.tasks,
             gate=WireGate(self, decision),
             printer=lambda _: None,
-            pointer=None if guide else self.pointer(),  # the pointer lane clicks: never in Guide
+            # The pointer lane clicks (never in Guide) and works from crops of the picture.
+            pointer=None if guide or blind else self.pointer(),
             elements=self.elements if self.target_app and not self.local else None,
             app_notes=AppNotes.in_data_dir(cfg.data_dir) if self.app_notes and getattr(cfg, "data_dir", "") else None,
             telemetry=self.telemetry,
@@ -872,6 +885,8 @@ class Session:
         )
         if planning and not self.local and self.mode == "background" and resolve_platform(self.platform) == "macos":
             b.hints.append(BACKGROUND_HINT)
+        if planning and blind:
+            b.hints.append(limits.NO_PICTURES_HINT)
         if planning and self.draw_notes:
             b.hints.extend(self.draw_notes)
             self.draw_notes = []
@@ -1199,6 +1214,8 @@ class Session:
 
         if self.live is not None or self.guard_tripped():
             return
+        if self.limits and not self.limits.pictures:
+            raise ValueError("live mode streams the screen, and the user shares no pictures")
         cfg = self.cfg
         if provider is not None and not isinstance(provider, str):
             raise ValueError("invalid live provider")
@@ -1459,6 +1476,8 @@ class Session:
                     mode=self.mode,
                     tasks=await self.call("tasks"),
                 )
+                if self.limits and not self.limits.pictures:
+                    del seen["jpeg"]
                 # The target app's controls, as the planner gets them, so the
                 # caller can name one (press #N) instead of guessing a point.
                 if self.target_app and not self.local:
@@ -1473,7 +1492,14 @@ class Session:
                     # Ids are unique per brain, so this is an id from an
                     # earlier app session (or none at all): never another task.
                     raise ValueError("unknown task: not started in this app session")
-                return self.describe(t)
+                # Why a line was refused, when one was: the note only says that it was.
+                return self.describe(t) | (dict(refused=self.refused) if self.refused else {})
+            case "request":
+                # The words behind the next `act` lines. An agent that drives
+                # the brain from outside (MCP) is the only one that knows them.
+                self.request_text = str(args["text"])[:2000]
+                self.refused = None
+                return dict(ok=True)
             case "set_mode":
                 self.idle()
                 self.validate_mode(args["mode"])
@@ -1484,6 +1510,7 @@ class Session:
                 return dict(stopped=True)
             case "run_task":
                 args.pop("user", None)
+                self.request_text, self.refused = str(args.get("text") or "")[:2000], None
                 # The caller names where frames go only within what the user
                 # configured (public #957): anything else is refused, never
                 # swapped for another backend.
@@ -1523,7 +1550,7 @@ class Session:
                 try:
                     answers = await get_decider(self.cfg.decider, self.cfg).decide(
                         [Question(**q) for q in args["questions"]],
-                        images=self.ring.latest(),
+                        images=() if self.limits and not self.limits.pictures else self.ring.latest(),
                     )
                 finally:
                     if thinking and self.status == "Thinking":

@@ -73,6 +73,10 @@ pub struct Client<T: Transport> {
     /// Results not sent yet.
     finished: Vec<CommandResult>,
     stopped: bool,
+    /// Confirmations the user has not answered (`ConfirmPolicy::Ask`), and
+    /// the ones nobody has shown them yet (id, summary).
+    unanswered: Vec<String>,
+    asked: Vec<(String, String)>,
     /// The OS user-input monitor (low-level hooks on Windows), polled between
     /// brain messages and before every command, so takeover and Esc twice
     /// fire while a batch runs.
@@ -105,6 +109,8 @@ impl<T: Transport> Client<T> {
             wake: None,
             finished: Vec::new(),
             stopped: false,
+            unanswered: Vec::new(),
+            asked: Vec::new(),
             monitor: None,
             log: Vec::new(),
             said: Vec::new(),
@@ -137,6 +143,27 @@ impl<T: Transport> Client<T> {
         let mut lines: Vec<String> = results.into_iter().map(result).collect();
         lines.extend(said.into_iter().map(|s| format!("say: {s}")));
         lines
+    }
+
+    /// Confirmations to show the user, each handed out once (id, summary).
+    pub fn take_asked(&mut self) -> Vec<(String, String)> {
+        std::mem::take(&mut self.asked)
+    }
+
+    /// The user's answer. Only a confirmation the brain asked for, once: an
+    /// unknown or already answered id does nothing.
+    pub fn answer_confirm(&mut self, id: &str, approved: bool) -> Result<(), String> {
+        let Some(i) = self.unanswered.iter().position(|u| u == id) else {
+            return Ok(());
+        };
+        self.unanswered.remove(i);
+        self.send(
+            ev::CONFIRM_REPLY,
+            &ConfirmReply {
+                confirm_id: id.to_string(),
+                approved: approved && !self.stopped,
+            },
+        )
     }
 
     fn send(&mut self, kind: &str, data: &impl Serialize) -> Result<(), String> {
@@ -336,6 +363,10 @@ impl<T: Transport> Client<T> {
             BrainEvent::Commands(c) => {
                 self.queue.extend(c.cmds.iter().cloned());
                 self.run_queue()?;
+            }
+            BrainEvent::ConfirmRequest(r) if self.cfg.confirm == ConfirmPolicy::Ask && !self.stopped => {
+                self.unanswered.push(r.confirm_id.clone());
+                self.asked.push((r.confirm_id.clone(), r.summary.clone()));
             }
             BrainEvent::ConfirmRequest(r) => {
                 let approved = self.cfg.confirm == ConfirmPolicy::Approve && !self.stopped;
@@ -633,6 +664,9 @@ impl<T: Transport> Client<T> {
             Decision::Interrupt => NackScope::UserInput,
             Decision::KillAll => {
                 self.stopped = true;
+                for id in self.unanswered.clone() {
+                    self.answer_confirm(&id, false)?;
+                }
                 NackScope::Escape
             }
         };

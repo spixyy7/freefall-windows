@@ -208,6 +208,47 @@ fn confirmations_are_denied_and_queries_never_read_other_apps() {
 }
 
 #[test]
+fn the_user_answers_each_confirmation_once() {
+    let (mut c, mut brain, _h) = session(Mode::DryRun, false);
+    c.cfg.confirm = ConfirmPolicy::Ask;
+    let ask = |brain: &mut Brain, c: &mut _, id: &str| {
+        brain.say(
+            "confirm.request",
+            json!({"confirm_id": id, "cmd_id": "c1", "summary": "press #1", "countdown_s": 60}),
+        );
+        Client::pump(c, T).unwrap();
+    };
+    ask(&mut brain, &mut c, "k1");
+    assert!(brain.idle(), "nothing is answered for the user");
+    assert_eq!(c.take_asked(), [("k1".to_string(), "press #1".to_string())]);
+    assert!(c.take_asked().is_empty());
+    c.answer_confirm("k9", true).unwrap();
+    assert!(brain.idle(), "an id the brain never sent");
+    c.answer_confirm("k1", true).unwrap();
+    assert_eq!(
+        brain.expect("confirm.reply"),
+        json!({"confirm_id": "k1", "approved": true})
+    );
+    c.answer_confirm("k1", true).unwrap();
+    assert!(brain.idle(), "answered already");
+
+    // Esc twice is a no to whatever is still open.
+    ask(&mut brain, &mut c, "k2");
+    for t in [0.0, 0.2] {
+        c.on_user_event(UserEvent {
+            kind: UserEventKind::KeyDown { escape: true },
+            tag: 0,
+            t,
+        })
+        .unwrap();
+    }
+    assert_eq!(
+        brain.expect("confirm.reply"),
+        json!({"confirm_id": "k2", "approved": false})
+    );
+}
+
+#[test]
 fn private_background_session_acts_on_the_target_without_the_pointer() {
     let (mut c, mut brain, h) = session(Mode::Background, true);
     h.tree.borrow_mut().extend([

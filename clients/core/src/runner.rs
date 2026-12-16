@@ -3,20 +3,25 @@
 //! ```text
 //! freefall-windows --fake [--brain ws://127.0.0.1:8765/v1/session] [--text "..."]
 //!                  [--mode dry-run|background|drive] [--private NAME] [--seconds N]
-//!                  [--stay]
+//!                  [--stay [--ask]]
 //! ```
 //!
 //! Dry-run is the default. `--fake` uses the fake backends (fixture frame,
 //! scripted accessibility tree, input recorder): nothing on this machine is
 //! captured or touched. Without `--fake` the OS backends are used once they
-//! exist. A headless client denies every confirmation.
+//! exist. A headless client denies every confirmation, unless the program that
+//! started it asks the user (`--ask`): then each one goes out as a line
+//! `ask ID SUMMARY`, and `yes ID` or `no ID` on stdin answers it. Nobody on
+//! stdin is a no.
 
+use std::sync::mpsc::{Receiver, TryRecvError, channel};
 use std::time::{Duration, Instant};
 
 use crate::backend::Backends;
 use crate::fakes;
 use crate::privacy::{CaptureScope, TargetBinding, private_display};
 use crate::protocol::{BrainEvent, DEFAULT_BRAIN_URL, Mode};
+use crate::safety::ConfirmPolicy;
 use crate::session::{Client, ClientConfig, UserMonitor};
 use crate::transport::{Transport, WsTransport};
 
@@ -31,6 +36,8 @@ pub struct Args {
     /// Stay connected with no task of its own, so another agent can work
     /// through the brain (`freefall mcp`), until Esc twice or the app closes.
     pub stay: bool,
+    /// Confirmations go to the program that started the client.
+    pub ask: bool,
 }
 
 pub fn parse_args(args: &[String]) -> Result<Args, String> {
@@ -42,6 +49,7 @@ pub fn parse_args(args: &[String]) -> Result<Args, String> {
         fake: false,
         seconds: 30,
         stay: false,
+        ask: false,
     };
     let mut it = args.iter();
     while let Some(flag) = it.next() {
@@ -54,6 +62,7 @@ pub fn parse_args(args: &[String]) -> Result<Args, String> {
             "--seconds" => a.seconds = value()?.parse().map_err(|_| "seconds must be a number")?,
             "--fake" => a.fake = true,
             "--stay" => a.stay = true,
+            "--ask" => a.ask = true,
             "--help" | "-h" => return Err(USAGE.into()),
             other => return Err(format!("unknown argument {other}\n{USAGE}")),
         }
@@ -75,10 +84,13 @@ pub fn parse_args(args: &[String]) -> Result<Args, String> {
     if a.stay && a.text.is_some() {
         return Err("--stay waits for another agent's commands; leave out --text".into());
     }
+    if a.ask && !a.stay {
+        return Err("--ask goes with --stay".into());
+    }
     Ok(a)
 }
 
-pub const USAGE: &str = "usage: --fake [--brain URL] [--text TEXT] [--mode dry-run|background|guide] [--private NAME] [--seconds N] [--stay]";
+pub const USAGE: &str = "usage: --fake [--brain URL] [--text TEXT] [--mode dry-run|background|guide] [--private NAME] [--seconds N] [--stay [--ask]]";
 
 /// The fake app instance `--private` binds to in fake runs.
 pub const FAKE_TARGET: TargetBinding = TargetBinding {
@@ -175,6 +187,9 @@ pub fn run_with_output(
     }
     let mut cfg = ClientConfig::new(client_name);
     cfg.mode = a.mode;
+    if a.ask {
+        cfg.confirm = ConfirmPolicy::Ask;
+    }
     if let Some(name) = &a.private {
         // Select once. Capture still checks the bound instance on every frame.
         let display = if cfg.platform.as_deref() == Some("windows") {
@@ -200,7 +215,7 @@ pub fn run_with_output(
     output(format!("session {} with {}", created.session, created.brain));
     c.capture_once()?;
     let outcome = match &a.text {
-        None if a.stay => stay_connected(&mut c, &mut output),
+        None if a.stay => stay_connected(&mut c, &mut output, a.ask.then(answers_on_stdin)),
         None => Ok(()), // a connection check
         Some(text) => {
             c.send_text(text)?;
@@ -226,10 +241,28 @@ pub fn run_with_output(
 /// Answer the brain until the user presses Esc twice or the Private-mode app
 /// closes, refreshing the frame every second. Lines go out as they come, and
 /// nothing piles up over a long session.
-fn stay_connected<T: Transport>(c: &mut Client<T>, output: &mut impl FnMut(String)) -> Result<(), String> {
+fn stay_connected<T: Transport>(
+    c: &mut Client<T>,
+    output: &mut impl FnMut(String),
+    answers: Option<Receiver<(String, bool)>>,
+) -> Result<(), String> {
     let mut last_frame = Instant::now();
     loop {
         c.poll_user()?;
+        for (id, summary) in c.take_asked() {
+            output(format!("ask {id} {}", summary.replace(['\r', '\n'], " ")));
+        }
+        if let Some(answers) = &answers {
+            loop {
+                match answers.try_recv() {
+                    Ok((id, yes)) => c.answer_confirm(&id, yes)?,
+                    Err(TryRecvError::Empty) => break,
+                    // The program that asks is gone, and with it the user's
+                    // window on all this.
+                    Err(TryRecvError::Disconnected) => return Ok(()),
+                }
+            }
+        }
         if !c.stopped() {
             c.pump(Duration::from_millis(100))?;
         }
@@ -246,6 +279,32 @@ fn stay_connected<T: Transport>(c: &mut Client<T>, output: &mut impl FnMut(Strin
         if let Some(why) = c.capture_ended() {
             return Err(format!("stopped sharing: {why}"));
         }
+    }
+}
+
+/// `yes ID` and `no ID` lines from the program that started the client.
+/// Anything else is ignored; the channel closes with stdin.
+fn answers_on_stdin() -> Receiver<(String, bool)> {
+    let (tx, rx) = channel();
+    std::thread::spawn(move || {
+        for line in std::io::stdin().lines() {
+            let Ok(line) = line else { break };
+            if let Some(answer) = parse_answer(&line)
+                && tx.send(answer).is_err()
+            {
+                break;
+            }
+        }
+    });
+    rx
+}
+
+fn parse_answer(line: &str) -> Option<(String, bool)> {
+    let (word, id) = line.trim().split_once(' ')?;
+    match word {
+        "yes" => Some((id.trim().to_string(), true)),
+        "no" => Some((id.trim().to_string(), false)),
+        _ => None,
     }
 }
 
@@ -391,7 +450,7 @@ mod tests {
             }
         }));
         let mut lines = Vec::new();
-        assert_eq!(stay_connected(&mut c, &mut |l| lines.push(l)), Ok(()));
+        assert_eq!(stay_connected(&mut c, &mut |l| lines.push(l), None), Ok(()));
         assert!(c.stopped());
         assert!(
             lines[0].starts_with("c_1 ok=true") && lines[1].starts_with("c_2 ok=true"),
@@ -415,6 +474,38 @@ mod tests {
         assert!(!a.stay && parse_args(&s(&["--stay"])).unwrap().stay);
         assert!(parse_args(&s(&["--stay", "--text", "hi"])).is_err());
         assert!(parse_args(&s(&["--stay", "--mode", "drive"])).is_err());
+        assert!(!a.ask && parse_args(&s(&["--stay", "--ask"])).unwrap().ask);
+        assert!(parse_args(&s(&["--ask"])).is_err(), "nobody to answer");
+    }
+
+    #[test]
+    fn only_a_clear_yes_is_a_yes() {
+        assert_eq!(parse_answer("yes k1"), Some(("k1".into(), true)));
+        assert_eq!(parse_answer(" no k1 \r"), Some(("k1".into(), false)));
+        for line in ["", "yes", "Yes k1", "k1 yes", "ok k1"] {
+            assert_eq!(parse_answer(line), None, "{line:?}");
+        }
+    }
+
+    #[test]
+    fn questions_go_out_once_and_end_with_the_program_that_asks() {
+        use crate::protocol::{encode, ev};
+        use crate::transport::mem_pair;
+        use serde_json::json;
+
+        let (transport, mut brain) = mem_pair();
+        let (backends, _h) = fakes::backends(Some(FAKE_TARGET));
+        let mut cfg = ClientConfig::new("test");
+        cfg.confirm = ConfirmPolicy::Ask;
+        let mut c = Client::new(cfg, transport, backends);
+        let asked = json!({"confirm_id": "k1", "cmd_id": "c1", "summary": "press #1\n(button \"Send\")", "countdown_s": 60});
+        brain.send_text(encode(ev::CONFIRM_REQUEST, Some("s_1"), 0.0, 1, &asked)).unwrap();
+        c.pump(Duration::from_secs(1)).unwrap();
+        let (tx, rx) = channel();
+        drop(tx); // the program that asks has gone
+        let mut lines = Vec::new();
+        assert_eq!(stay_connected(&mut c, &mut |l| lines.push(l), Some(rx)), Ok(()));
+        assert_eq!(lines, ["ask k1 press #1 (button \"Send\")"]);
         assert_eq!(
             parse_args(&s(&["--mode", "background", "--private", "FixtureApp"]))
                 .unwrap()

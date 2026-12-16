@@ -140,11 +140,9 @@ def build(bridge=None, host="127.0.0.1", port=8766, *, http=False):
     async def freefall_observe():
         """Return the latest JPEG, frame sequence, mode, label and task states."""
         data = await bridge.call("observe")
-        jpeg = data.pop("jpeg")
-        return [
-            TextContent(type="text", text=json.dumps(data)),
-            ImageContent(type="image", data=jpeg, mimeType="image/jpeg"),
-        ]
+        jpeg = data.pop("jpeg", None)  # none when the user shares no pictures
+        seen = [TextContent(type="text", text=json.dumps(data))]
+        return [*seen, ImageContent(type="image", data=jpeg, mimeType="image/jpeg")] if jpeg else seen
 
     @m.tool()
     async def freefall_run_task(

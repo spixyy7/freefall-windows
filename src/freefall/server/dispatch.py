@@ -13,9 +13,10 @@ from ..act.executor import Executor, ExecResult
 from ..brain.loop import STOPPED_BEFORE_SEND, Brain
 from ..clock import ActionTiming
 from ..commands import COORD_VERBS, ELEMENT_REF_VERBS, GUIDE_VERBS, MUTATING, Command, describe_command, parse_line
+from ..commands import command_element, element_dialog, element_names
 from ..elements import _clean_text
 from ..act.keys import normalize_key
-from ..safety.gate import MODIFIER_KEYS, SafetyGate, _unside
+from ..safety.gate import MODIFIER_KEYS, SafetyGate, Verdict, _unside
 from ..tasks.routines import Recording
 
 
@@ -100,6 +101,11 @@ class WireGate(SafetyGate):
         self.s = session
         cfg = session.cfg
         live = session.mode != "dry-run"
+        if getattr(session, "limits", None) and getattr(decider, "name", "") == "local":
+            # The gate has this word check itself and gives it only the line
+            # and what it touches. As a decider it also reads the request, so
+            # "write Pip and press send" asked about writing Pip too.
+            decider = None
         super().__init__(
             decider,
             live=live,
@@ -166,9 +172,29 @@ class WireGate(SafetyGate):
         await s.label("Working")
         return approved is True
 
-    async def finalize(self, cmd, v):
-        v = self.ordered_verdict(cmd, v)
+    def limited(self, cmd, v):
+        """The verdict after the user's limits (safety/limits.py): they only
+        ever turn an allow or an ask into a refusal."""
         s = self.s
+        limits = getattr(s, "limits", None)
+        if limits is None or v.action == "deny":
+            return v
+        why = limits.refuses(cmd)
+        if why is None and v.action == "confirm":
+            el = command_element(cmd)
+            about = [v.reason, *(element_names(el) if el else []), element_dialog(el) if el else ""]
+            if el is None:
+                # A key, a point or plain typing names no target. What the
+                # user asked for says what it is most likely about.
+                about.append(getattr(s, "request_text", ""))
+            why = limits.refuses_kind(about)
+        return Verdict("deny", why, v.risk, v.decision_ms, v.backend) if why else v
+
+    async def finalize(self, cmd, v):
+        v = self.limited(cmd, self.ordered_verdict(cmd, v))
+        s = self.s
+        if v.action == "deny":
+            s.refused = v.reason
         await s.emit(
             "computer.safety.finished",
             cmd_id=s.cmd_id,
@@ -176,7 +202,10 @@ class WireGate(SafetyGate):
             risk=v.risk,
             reason=v.reason,
         )
-        return await super().finalize(cmd, v)
+        v = await super().finalize(cmd, v)
+        if v.action == "deny":
+            s.refused = v.reason
+        return v
 
 
 class DryRunOnly(ValueError):
@@ -549,7 +578,9 @@ class SessionBrain(Brain):
         commands = [parse_line(line, width=frame.width, height=frame.height, elements=table) for line in lines]
         if any(not isinstance(c, Command) or "\n" in line or "\r" in line for c, line in zip(commands, lines)):
             raise ValueError("invalid command batch")
-        self.task = "Direct commands"
+        # What the user asked the agent that sends these lines, when it said so:
+        # the risk check reads it for lines that name no target.
+        self.task = getattr(self.executor.s, "request_text", "") or "Direct commands"
         with self.acting():
             try:
                 for i, cmd in enumerate(commands, 1):

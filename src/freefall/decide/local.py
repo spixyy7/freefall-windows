@@ -51,7 +51,7 @@ IMPERATIVE = re.compile(
 )
 
 
-# The same two lists in the languages the docs cover (es, fr, de, pt, ru with
+# The same two lists in the languages the docs cover (es, fr, de, pt, sr, ru with
 # word boundaries; ar, hi, zh, ja, ko as plain substrings, since their words
 # are not split by \b). More risk words only ever ask for more confirmations.
 _RISKY_WORDS = (
@@ -74,6 +74,13 @@ _RISKY_WORDS = (
     "comprando|senhas|remover|removendo|"  # pt
     "отправь|отправить|удали|удалить|купи|купить|оплати|оплатить|опубликуй|опубликовать|переведи|перевести|"
     "отправка|удаление|стереть|оплата|пароль|войти|вход|отписаться|заказать|оформить заказ|"
+    "pošalji|pošaljite|pošaljem|posalji|posaljite|slanje|odgovori|objavi|objavite|objavljivanje|prosledi|"
+    "obriši|obrišite|obrisi|obrisite|izbriši|izbrisi|brisanje|ukloni|uklonite|uklanjanje|deinstaliraj|"
+    "kupi|kupite|kupovina|plati|platite|plaćanje|placanje|naruči|naručite|naruci|narucite|poruči|uplati|uplata|"
+    "lozinka|lozinku|šifra|šifru|prijavi se|prijavite se|prijava|odjavi pretplatu|"  # sr, Latin
+    "пошаљи|пошаљите|слање|одговори|објави|објавите|проследи|обриши|обришите|избриши|брисање|уклони|уклоните|"
+    "купи|купите|куповина|плати|платите|плаћање|наручи|наручите|поручи|уплати|уплата|лозинка|лозинку|шифра|"
+    "пријави се|пријавите се|пријава|"  # sr, Cyrillic
     "отправки|отправляю|отправлять|отправляет|отправьте|удаления|удаляю|удалять|удаляет|удалите|оплаты|"
     "оплачиваю|оплатите|покупка|покупки|купите|пароли|пароля|паролем|войдите|отпишитесь|отписка"  # ru
 )

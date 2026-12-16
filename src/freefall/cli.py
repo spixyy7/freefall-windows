@@ -1365,6 +1365,10 @@ def build_parser() -> argparse.ArgumentParser:
         choices=["parakeet:v3", "canary:180m-flash", "whisper:small", "whisper:turbo"],
     )
     speech.set_defaults(func=cmd_speech_model)
+    talk = sub.add_parser("talk", help="let a dictation app hand spoken requests to an AI that uses one app (Windows)")
+    talk.add_argument("--check", metavar="AI", help="only say whether this AI can be used: claude, chatgpt, vendor:model")
+    talk.set_defaults(func=cmd_talk)
+
     mcp = sub.add_parser("mcp", help="expose local brain tools over stdio or HTTP")
     mcp.add_argument("--http", metavar="127.0.0.1:8766")
     mcp.set_defaults(func=cmd_mcp)
@@ -1678,6 +1682,12 @@ def cmd_speech_model(args):
         return 1
     print("ready", flush=True)
     return 0
+
+
+def cmd_talk(args):
+    from .talk import main as talk_main
+
+    return talk_main(args.check)
 
 
 def cmd_mcp(args):
