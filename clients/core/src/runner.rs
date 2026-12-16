@@ -3,6 +3,7 @@
 //! ```text
 //! freefall-windows --fake [--brain ws://127.0.0.1:8765/v1/session] [--text "..."]
 //!                  [--mode dry-run|background|drive] [--private NAME] [--seconds N]
+//!                  [--stay]
 //! ```
 //!
 //! Dry-run is the default. `--fake` uses the fake backends (fixture frame,
@@ -27,6 +28,9 @@ pub struct Args {
     pub private: Option<String>,
     pub fake: bool,
     pub seconds: u64,
+    /// Stay connected with no task of its own, so another agent can work
+    /// through the brain (`freefall mcp`), until Esc twice or the app closes.
+    pub stay: bool,
 }
 
 pub fn parse_args(args: &[String]) -> Result<Args, String> {
@@ -37,6 +41,7 @@ pub fn parse_args(args: &[String]) -> Result<Args, String> {
         private: None,
         fake: false,
         seconds: 30,
+        stay: false,
     };
     let mut it = args.iter();
     while let Some(flag) = it.next() {
@@ -48,6 +53,7 @@ pub fn parse_args(args: &[String]) -> Result<Args, String> {
             "--private" => a.private = Some(value()?),
             "--seconds" => a.seconds = value()?.parse().map_err(|_| "seconds must be a number")?,
             "--fake" => a.fake = true,
+            "--stay" => a.stay = true,
             "--help" | "-h" => return Err(USAGE.into()),
             other => return Err(format!("unknown argument {other}\n{USAGE}")),
         }
@@ -66,11 +72,13 @@ pub fn parse_args(args: &[String]) -> Result<Args, String> {
     if a.text.as_ref().is_some_and(|text| text.trim().is_empty()) {
         return Err("--text needs a non-empty request".into());
     }
+    if a.stay && a.text.is_some() {
+        return Err("--stay waits for another agent's commands; leave out --text".into());
+    }
     Ok(a)
 }
 
-pub const USAGE: &str =
-    "usage: --fake [--brain URL] [--text TEXT] [--mode dry-run|background|guide] [--private NAME] [--seconds N]";
+pub const USAGE: &str = "usage: --fake [--brain URL] [--text TEXT] [--mode dry-run|background|guide] [--private NAME] [--seconds N] [--stay]";
 
 /// The fake app instance `--private` binds to in fake runs.
 pub const FAKE_TARGET: TargetBinding = TargetBinding {
@@ -192,6 +200,7 @@ pub fn run_with_output(
     output(format!("session {} with {}", created.session, created.brain));
     c.capture_once()?;
     let outcome = match &a.text {
+        None if a.stay => stay_connected(&mut c, &mut output),
         None => Ok(()), // a connection check
         Some(text) => {
             c.send_text(text)?;
@@ -202,16 +211,8 @@ pub fn run_with_output(
     // Exit: let go of anything the agent still holds (the Drop does it too,
     // for error paths; this one reports what was released).
     let released = c.release_input();
-    for r in &c.results {
-        output(format!(
-            "{} ok={} {}",
-            r.cmd_id,
-            r.ok,
-            r.error.as_deref().unwrap_or_default()
-        ));
-    }
-    for s in &c.said {
-        output(format!("say: {s}"));
+    for line in c.take_lines() {
+        output(line);
     }
     if c.stopped() {
         output("stopped: Esc pressed twice".into());
@@ -220,6 +221,32 @@ pub fn run_with_output(
         output(format!("released: {}", released.join(", ")));
     }
     outcome
+}
+
+/// Answer the brain until the user presses Esc twice or the Private-mode app
+/// closes, refreshing the frame every second. Lines go out as they come, and
+/// nothing piles up over a long session.
+fn stay_connected<T: Transport>(c: &mut Client<T>, output: &mut impl FnMut(String)) -> Result<(), String> {
+    let mut last_frame = Instant::now();
+    loop {
+        c.poll_user()?;
+        if !c.stopped() {
+            c.pump(Duration::from_millis(100))?;
+        }
+        for line in c.take_lines() {
+            output(line);
+        }
+        if c.stopped() {
+            return Ok(());
+        }
+        if last_frame.elapsed() >= Duration::from_secs(1) {
+            c.capture_once()?;
+            last_frame = Instant::now();
+        }
+        if let Some(why) = c.capture_ended() {
+            return Err(format!("stopped sharing: {why}"));
+        }
+    }
 }
 
 /// Answer the brain until the task ends. `Ok` when it is done or the user
@@ -316,6 +343,65 @@ mod tests {
     }
 
     #[test]
+    fn staying_runs_commands_until_escape_twice() {
+        use crate::protocol::{encode, ev};
+        use crate::safety::{UserEvent, UserEventKind};
+        use crate::transport::mem_pair;
+        use serde_json::json;
+
+        let (transport, mut brain) = mem_pair();
+        let (backends, h) = fakes::backends(Some(FAKE_TARGET));
+        let mut cfg = ClientConfig::new("test");
+        cfg.mode = Mode::Background;
+        cfg.scope = CaptureScope::Private {
+            display: 1,
+            binding: FAKE_TARGET,
+            name: "Fixture".into(),
+        };
+        let mut c = Client::new(cfg, transport, backends);
+        let created = json!({"session": "s_1", "brain": "test"});
+        brain
+            .send_text(encode(ev::SESSION_CREATED, Some("s_1"), 0.0, 1, &created))
+            .unwrap();
+        c.start(Duration::from_secs(1)).unwrap();
+        c.capture_once().unwrap();
+        // A finished task does not end the session; a second one still runs.
+        for (i, id) in ["c_1", "c_2"].iter().enumerate() {
+            let cmds = json!({"cmds": [{"cmd_id": id, "line": "click 10 10", "frame_seq": 1, "mode": "background"}]});
+            brain
+                .send_text(encode(ev::COMMANDS, Some("s_1"), 1.0, i as u64 * 2 + 2, &cmds))
+                .unwrap();
+            let done = json!({"task_id": i + 1, "state": "done", "title": "test"});
+            brain
+                .send_text(encode(ev::TASK_UPDATED, Some("s_1"), 1.0, i as u64 * 2 + 3, &done))
+                .unwrap();
+        }
+        let mut polls = 0;
+        c.set_user_monitor(Box::new(move || {
+            polls += 1;
+            let esc = |t| UserEvent {
+                kind: UserEventKind::KeyDown { escape: true },
+                tag: 0,
+                t,
+            };
+            if polls == 12 {
+                vec![esc(1.0), esc(1.3)]
+            } else {
+                Vec::new()
+            }
+        }));
+        let mut lines = Vec::new();
+        assert_eq!(stay_connected(&mut c, &mut |l| lines.push(l)), Ok(()));
+        assert!(c.stopped());
+        assert!(
+            lines[0].starts_with("c_1 ok=true") && lines[1].starts_with("c_2 ok=true"),
+            "{lines:?}"
+        );
+        assert!(c.results.is_empty(), "nothing piles up");
+        assert!(*h.grabs.borrow() >= 1);
+    }
+
+    #[test]
     fn dry_run_is_the_default_and_drive_is_refused() {
         let a = parse_args(&s(&["--fake", "--text", "hi"])).unwrap();
         assert_eq!(
@@ -326,6 +412,9 @@ mod tests {
         assert!(parse_args(&s(&["--mode", "drive"])).is_err());
         assert!(parse_args(&s(&["--mode"])).is_err());
         assert!(parse_args(&s(&["--bogus"])).is_err());
+        assert!(!a.stay && parse_args(&s(&["--stay"])).unwrap().stay);
+        assert!(parse_args(&s(&["--stay", "--text", "hi"])).is_err());
+        assert!(parse_args(&s(&["--stay", "--mode", "drive"])).is_err());
         assert_eq!(
             parse_args(&s(&["--mode", "background", "--private", "FixtureApp"]))
                 .unwrap()

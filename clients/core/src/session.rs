@@ -121,6 +121,24 @@ impl<T: Transport> Client<T> {
         self.stopped
     }
 
+    /// Why capture ended for good (the Private-mode app closed), if it did.
+    pub fn capture_ended(&self) -> Option<&str> {
+        self.guard.tripped()
+    }
+
+    /// Command results and replies since the last call, as printable lines.
+    /// The local notes and labels are dropped with them.
+    pub fn take_lines(&mut self) -> Vec<String> {
+        self.log.clear();
+        self.labels.clear();
+        let results = std::mem::take(&mut self.results);
+        let said = std::mem::take(&mut self.said);
+        let result = |r: CommandResult| format!("{} ok={} {}", r.cmd_id, r.ok, r.error.unwrap_or_default());
+        let mut lines: Vec<String> = results.into_iter().map(result).collect();
+        lines.extend(said.into_iter().map(|s| format!("say: {s}")));
+        lines
+    }
+
     fn send(&mut self, kind: &str, data: &impl Serialize) -> Result<(), String> {
         self.ids += 1;
         let text = encode(kind, self.session.as_deref(), self.now(), self.ids, data);

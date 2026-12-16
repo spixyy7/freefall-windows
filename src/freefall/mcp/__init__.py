@@ -106,6 +106,10 @@ class Bridge:
             if "value" in response:
                 await self.close()
                 return response["value"]
+        if os.environ.get("FREEFALL_MCP_APP_ONLY"):
+            # Whoever started this server shared one app. Without it, the
+            # local session below would show the caller the whole screen.
+            raise ValueError("no app is connected: the user stopped Freefall or closed the app")
         if not self.local:
             self.local = Session(load_config())
         return await self.local.call(op, **args)

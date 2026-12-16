@@ -1452,13 +1452,19 @@ class Session:
                 if not await self.ring.wait_first():
                     raise ValueError("no screen frame")
                 f = self.ring.newest()
-                return dict(
+                seen = dict(
                     jpeg=f.b64(),
                     seq=f.seq,
                     label=self.status,
                     mode=self.mode,
                     tasks=await self.call("tasks"),
                 )
+                # The target app's controls, as the planner gets them, so the
+                # caller can name one (press #N) instead of guessing a point.
+                if self.target_app and not self.local:
+                    table = await self.elements.wait_for(f.seq, f.width, f.height)
+                    seen["elements"] = table.lines() if table else []
+                return seen
             case "tasks":
                 return [self.describe(t) for t in self.tasks.list()]
             case "task_status":
