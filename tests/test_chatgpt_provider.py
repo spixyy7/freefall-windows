@@ -119,8 +119,9 @@ def unexpected_status(_):
 
 
 def test_doctor_without_posix_ownership_checks(tmp_path, monkeypatch):
-    """Windows has no getuid. Neither discovery nor an explicit path can establish trust."""
+    """No getuid and not Windows: neither discovery nor an explicit path can establish trust."""
     exe = make_exe(tmp_path / "bin/codex")
+    monkeypatch.setattr(chatgpt, "_WINDOWS", False)
     monkeypatch.delattr(os, "getuid", raising=False)
     monkeypatch.setattr(Path, "home", lambda: tmp_path)
     monkeypatch.setenv("PATH", str(exe.parent))

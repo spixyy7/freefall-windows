@@ -41,12 +41,13 @@ import json
 import os
 import re
 import subprocess
+import sys
 from collections import deque
 from glob import glob
 from pathlib import Path
 from typing import Any, AsyncIterator, Callable, Sequence
 
-from .. import __version__
+from .. import __version__, _win_trust
 from .base import Delta, Frame, Message, ProviderError, StreamTiming, ToolSpec
 
 TOOL_NAME = "freefall_commands"
@@ -130,12 +131,26 @@ INSTALL_HINT = (
 # Groups whose members can already act as root (macOS): a folder they may write
 # to is as trusted as a root-owned one. Homebrew's /opt/homebrew/bin is admin-writable.
 _TRUSTED_GIDS = {0, 80}  # wheel, admin
-_SYSTEM_PATH = ["/usr/bin", "/bin", "/usr/sbin", "/sbin"]
+_WINDOWS = sys.platform == "win32"
+_SYSTEM_PATH = (
+    [os.path.join(os.environ.get("SYSTEMROOT", "C:/Windows"), "System32")]
+    if _WINDOWS
+    else ["/usr/bin", "/bin", "/usr/sbin", "/sbin"]
+)
+# Windows: the real program only. A codex.cmd (npm) runs through cmd.exe, which
+# reads the arguments again by its own quoting rules.
+_CODEX = "codex.exe" if _WINDOWS else "codex"
 
 
 def _candidate_dirs(home: Path) -> list[str]:
     """Where `codex` usually lives. Searched before PATH, so an earlier PATH
     folder cannot shadow a normal install."""
+    if _WINDOWS:
+        return [
+            str(home / "AppData/Local/Programs/OpenAI/Codex/bin"),
+            str(home / ".local/bin"),
+            str(home / ".cargo/bin"),
+        ]
     dirs = [
         str(home / ".local/bin"),
         "/opt/homebrew/bin",
@@ -150,8 +165,8 @@ def _candidate_dirs(home: Path) -> list[str]:
 
 
 def ownership_issue() -> str | None:
-    """Windows needs a native ownership check before we can trust a CLI."""
-    if not hasattr(os, "getuid"):
+    """Windows reads the access list (_win_trust); other systems need getuid."""
+    if not _WINDOWS and not hasattr(os, "getuid"):
         return (
             "Freefall could not find a trusted Codex CLI because file ownership checks "
             "are unavailable on this platform. Choose another provider."
@@ -163,6 +178,8 @@ def _safe_owner(path: Path) -> bool:
     """Owned by root or this user, not writable by others (or by a group that is not wheel/admin)."""
     if ownership_issue():
         return False
+    if _WINDOWS:
+        return _win_trust.safe_owner(path)
     try:
         st = path.stat()
     except OSError:
@@ -185,7 +202,13 @@ def trusted_executable(path: str | Path) -> str | None:
         return None
     if not real.is_file() or not os.access(real, os.X_OK):
         return None
-    if all(_safe_owner(x) for x in {p.parent, real, real.parent}):
+    check = {p.parent, real, real.parent}
+    if _WINDOWS:
+        if real.suffix.lower() != ".exe":
+            return None
+        home = Path.home()
+        check |= {*_win_trust.parents(p.parent, home), *_win_trust.parents(real.parent, home)}
+    if all(_safe_owner(x) for x in check):
         return str(p)
     return None
 
@@ -225,7 +248,7 @@ def find_codex(config: Any = None, env: dict[str, str] | None = None, home: Path
         if folder in seen or not _safe_owner(Path(folder)):
             continue
         seen.add(folder)
-        found = trusted_executable(os.path.join(folder, "codex"))
+        found = trusted_executable(os.path.join(folder, _CODEX))
         if found:
             return found
     return None
@@ -253,6 +276,17 @@ _ENV_KEEP = {
     "no_proxy",
     "all_proxy",
     "__CF_USER_TEXT_ENCODING",
+    # Windows: programs do not start or find their own folders without these.
+    "SYSTEMROOT",
+    "SYSTEMDRIVE",
+    "WINDIR",
+    "COMSPEC",
+    "USERPROFILE",
+    "APPDATA",
+    "LOCALAPPDATA",
+    "PROGRAMDATA",
+    "TEMP",
+    "TMP",
 }
 
 
