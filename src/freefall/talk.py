@@ -19,6 +19,7 @@ More that can be in it:
     "whole": true            it sees the whole display the app is on. It still acts in the app only.
     "never": ["KeePass"]     programs that are black in that picture
     "only": ["Excel"]        every other program is black in it
+    "frame": true            Windows keeps its yellow frame around what is captured
     "switch": true           it may ask to go to another app (below). `app` can then be "".
 
 Then, whenever the user says so:
@@ -372,6 +373,7 @@ class Talk:
         self.never = names(setup.get("never") or [])
         self.only = None if setup.get("only") is None else names(setup["only"])
         self.switch = setup.get("switch") is True
+        self.frame = setup.get("frame") is True
         if self.effort not in EFFORTS or not (self.app or self.switch):
             raise ValueError("setup")
         if not _MODEL.fullmatch(self.ai) or (self.model and not _MODEL.fullmatch(self.model)):
@@ -446,6 +448,7 @@ class Talk:
             if self.whole and self.limits.pictures:
                 argv += ["--whole", "--never", "|".join(self.never)]
                 argv += [] if self.only is None else ["--only", "|".join(self.only)]
+            argv += [] if self.frame else ["--no-frame"]
             client = await self.part(*argv, stdin=asyncio.subprocess.PIPE)
             last = b""
             while line := await client.stdout.readline():

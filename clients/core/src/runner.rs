@@ -4,6 +4,7 @@
 //! freefall-windows --fake [--brain ws://127.0.0.1:8765/v1/session] [--text "..."]
 //!                  [--mode dry-run|background|drive] [--private NAME] [--seconds N]
 //!                  [--stay [--ask]] [--whole [--never "A|B"] [--only "A|B"]]
+//!                  [--no-frame]
 //! ```
 //!
 //! Dry-run is the default. `--fake` uses the fake backends (fixture frame,
@@ -41,6 +42,9 @@ pub struct Args {
     /// With `--private`: the picture holds the whole display, without the
     /// programs named here. Commands still reach only the private app.
     pub whole: Option<Veil>,
+    /// The frame Windows draws around what is being captured. Off only for a
+    /// program that shows in its own way that the screen is shared.
+    pub frame: bool,
 }
 
 fn names(list: &str) -> Vec<String> {
@@ -58,6 +62,7 @@ pub fn parse_args(args: &[String]) -> Result<Args, String> {
         stay: false,
         ask: false,
         whole: None,
+        frame: true,
     };
     let mut veil = Veil::default();
     let mut it = args.iter();
@@ -73,6 +78,7 @@ pub fn parse_args(args: &[String]) -> Result<Args, String> {
             "--stay" => a.stay = true,
             "--ask" => a.ask = true,
             "--whole" => a.whole = Some(Veil::default()),
+            "--no-frame" => a.frame = false,
             "--never" => veil.never = names(&value()?),
             "--only" => veil.only = Some(names(&value()?)),
             "--help" | "-h" => return Err(USAGE.into()),
@@ -110,7 +116,7 @@ pub fn parse_args(args: &[String]) -> Result<Args, String> {
     Ok(a)
 }
 
-pub const USAGE: &str = "usage: --fake [--brain URL] [--text TEXT] [--mode dry-run|background|guide] [--private NAME] [--seconds N] [--stay [--ask]] [--whole [--never \"A|B\"] [--only \"A|B\"]]";
+pub const USAGE: &str = "usage: --fake [--brain URL] [--text TEXT] [--mode dry-run|background|guide] [--private NAME] [--seconds N] [--stay [--ask]] [--whole [--never \"A|B\"] [--only \"A|B\"]] [--no-frame]";
 
 /// The fake app instance `--private` binds to in fake runs.
 pub const FAKE_TARGET: TargetBinding = TargetBinding {
@@ -497,6 +503,7 @@ mod tests {
         assert!(parse_args(&s(&["--stay", "--mode", "drive"])).is_err());
         assert!(!a.ask && parse_args(&s(&["--stay", "--ask"])).unwrap().ask);
         assert!(parse_args(&s(&["--ask"])).is_err(), "nobody to answer");
+        assert!(a.frame && !parse_args(&s(&["--no-frame"])).unwrap().frame);
     }
 
     #[test]

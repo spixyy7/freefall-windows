@@ -4,10 +4,10 @@
 //! and a failed window capture means no frame (never a fallback to the
 //! monitor). D3D11 staging readback, then JPEG through WIC.
 //!
-//! Capture sessions stay open between frames, and Windows would keep its
-//! yellow border around what is being shared for the whole run. It is turned
-//! off where Windows allows that: the client's disclosure line and whatever
-//! drives the client say that it is looking.
+//! Capture sessions stay open between frames, so Windows keeps its yellow
+//! capture border around what is being shared for the whole run: the
+//! system's own live indicator, next to the client's disclosure line.
+//! `--no-frame` leaves it out where Windows allows that.
 
 use std::collections::HashMap;
 use std::time::{Duration, Instant};
@@ -135,13 +135,15 @@ struct Stream {
 }
 
 impl Stream {
-    fn open(d3d: &D3d, item: GraphicsCaptureItem) -> Result<Stream, String> {
+    fn open(d3d: &D3d, item: GraphicsCaptureItem, frame: bool) -> Result<Stream, String> {
         let size = item.Size().map_err(err("item size"))?;
         let pool =
             Direct3D11CaptureFramePool::CreateFreeThreaded(&d3d.winrt, FORMAT, 2, size).map_err(err("frame pool"))?;
         let session = pool.CreateCaptureSession(&item).map_err(err("session"))?;
-        // Before Windows 11 there is no such switch, and the border stays.
-        let _ = session.SetIsBorderRequired(false);
+        if !frame {
+            // Before Windows 11 there is no such switch, and the border stays.
+            let _ = session.SetIsBorderRequired(false);
+        }
         session.StartCapture().map_err(err("start"))?;
         Ok(Stream {
             pool,
@@ -256,13 +258,15 @@ pub struct WinCapture {
     target: Option<TargetBinding>,
     /// The whole display is shared around the bound app, without these programs.
     veil: Option<Veil>,
+    /// Windows' own border around what is captured.
+    frame: bool,
 }
 
 /// How far the picture may lag behind the list of windows.
 const SETTLE: Duration = Duration::from_millis(50);
 
 impl WinCapture {
-    pub fn new(target: Option<TargetBinding>, veil: Option<Veil>) -> Result<WinCapture, String> {
+    pub fn new(target: Option<TargetBinding>, veil: Option<Veil>, frame: bool) -> Result<WinCapture, String> {
         if !GraphicsCaptureSession::IsSupported().unwrap_or(false) {
             return Err("capture: Windows.Graphics.Capture is not supported here (Windows 10 1903 or later)".into());
         }
@@ -277,6 +281,7 @@ impl WinCapture {
             streams: HashMap::new(),
             target,
             veil,
+            frame,
         })
     }
 
@@ -332,7 +337,7 @@ impl WinCapture {
             // SAFETY: a monitor handle from EnumDisplayMonitors.
             let item: GraphicsCaptureItem =
                 unsafe { Self::interop()?.CreateForMonitor(m.handle) }.map_err(err("monitor item"))?;
-            self.streams.insert(key, Stream::open(&self.d3d, item)?);
+            self.streams.insert(key, Stream::open(&self.d3d, item, self.frame)?);
         }
         let d3d = &self.d3d;
         let img = self.streams.get_mut(&key).unwrap().latest(d3d)?;
@@ -344,7 +349,7 @@ impl WinCapture {
             // SAFETY: a top-level window handle of the bound target, checked by the caller.
             let item: GraphicsCaptureItem =
                 unsafe { Self::interop()?.CreateForWindow(probe::hwnd(hwnd)) }.map_err(err("window item"))?;
-            self.streams.insert(hwnd, Stream::open(&self.d3d, item)?);
+            self.streams.insert(hwnd, Stream::open(&self.d3d, item, self.frame)?);
         }
         let d3d = &self.d3d;
         self.streams.get_mut(&hwnd).unwrap().latest(d3d)

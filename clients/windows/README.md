@@ -13,9 +13,9 @@ freefall-windows --fake ...      # fake backends, any OS: nothing captured or to
 Dry-run is the default. Full screen is the default capture scope; `--private
 APP` (the executable name, e.g. `notepad`) binds the session to the topmost
 running instance of that app (pid plus process creation time). The client
-prints what it shares before the first frame. The yellow border Windows draws
-around a capture is turned off where Windows allows it (Windows 11). Esc twice
-stops everything.
+prints what it shares before the first frame, and Windows draws its yellow
+capture border around it while the run lasts. `--no-frame` leaves that border
+out where Windows allows it (Windows 11). Esc twice stops everything.
 
 Command results and replies go to stdout. The exit status is 0 when the task
 is done, when you stopped it with Esc twice, or when there was no `--text`
