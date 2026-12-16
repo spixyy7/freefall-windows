@@ -109,12 +109,32 @@ class Bridge:
         if os.environ.get("FREEFALL_MCP_APP_ONLY"):
             # Whoever started this server shared one app. Without it, the
             # local session below would show the caller the whole screen.
-            if os.environ.get("FREEFALL_TALK"):
+            if "app" in talk_tools():
                 raise ValueError("no app is open to you now: call freefall_use_app with the one the user wants")
             raise ValueError("no app is connected: the user stopped Freefall or closed the app")
         if not self.local:
             self.local = Session(load_config())
         return await self.local.call(op, **args)
+
+
+def talk_tools() -> list[str]:
+    """What `freefall talk` offers on top, when it started this server: app, memory."""
+    return os.environ.get("FREEFALL_TALK_TOOLS", "").split(",") if os.environ.get("FREEFALL_TALK") else []
+
+
+async def ask_talk(**order) -> str:
+    """One order to the `freefall talk` that started this server, and what it says."""
+    port, token = os.environ["FREEFALL_TALK"].split(":")
+    reader, writer = await asyncio.open_connection("127.0.0.1", int(port))
+    try:
+        writer.write(json.dumps(dict(token=token, **order)).encode() + b"\n")
+        await writer.drain()
+        answer = json.loads(await reader.readline() or b"{}")
+    finally:
+        writer.close()
+    if not answer.get("ok"):
+        raise ValueError(answer.get("say") or "that did not work")
+    return answer["say"]
 
 
 def build(bridge=None, host="127.0.0.1", port=8766, *, http=False):
@@ -148,24 +168,28 @@ def build(bridge=None, host="127.0.0.1", port=8766, *, http=False):
         """Return the latest JPEG, frame sequence, mode, label and task states."""
         return seen(await bridge.call("observe"))
 
-    if talk := os.environ.get("FREEFALL_TALK"):  # `freefall talk` started this server
+    if "app" in talk_tools():
 
         @m.tool()
         async def freefall_use_app(name: str):
             """Go to another app: bring it to the front, or open it when it is not running.
             The name as the user said it; a near match is found. Returns what is in the app,
             like freefall_observe, and from then on every line acts there."""
-            port, token = talk.split(":")
-            reader, writer = await asyncio.open_connection("127.0.0.1", int(port))
-            try:
-                writer.write(json.dumps(dict(token=token, name=name)).encode() + b"\n")
-                await writer.drain()
-                answer = json.loads(await reader.readline() or b"{}")
-            finally:
-                writer.close()
-            if not answer.get("ok"):
-                raise ValueError(answer.get("say") or "that did not work")
-            return [TextContent(type="text", text=answer["say"]), *seen(await bridge.call("observe"))]
+            said = await ask_talk(name=name)
+            return [TextContent(type="text", text=said), *seen(await bridge.call("observe"))]
+
+    if "memory" in talk_tools():
+
+        @m.tool()
+        async def freefall_remember(note: str, instead_of: str = "") -> str:
+            """Keep one note for later sessions, only when the user asks you to remember something.
+            The note has to make sense by itself. `instead_of` is the exact text of a note it replaces."""
+            return await ask_talk(note=note, instead_of=instead_of)
+
+        @m.tool()
+        async def freefall_forget(note: str) -> str:
+            """Drop one note, only when the user asks for it. `note` is its exact text."""
+            return await ask_talk(note="", instead_of=note)
 
     @m.tool()
     async def freefall_run_task(

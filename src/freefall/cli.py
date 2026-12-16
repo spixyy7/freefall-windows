@@ -1367,6 +1367,10 @@ def build_parser() -> argparse.ArgumentParser:
     speech.set_defaults(func=cmd_speech_model)
     talk = sub.add_parser("talk", help="let a dictation app hand spoken requests to an AI that uses one app (Windows)")
     talk.add_argument("--check", metavar="AI", help="only say whether this AI can be used: claude, chatgpt, vendor:model")
+    talk.add_argument("--models", metavar="AI", help="only list the models this AI has")
+    talk.add_argument("--sign-in", metavar="AI", help="only sign in, in the browser: claude or chatgpt")
+    talk.add_argument("--access", choices=["plan", "key"], help="with the plan, or with the key in FREEFALL_TALK_KEY")
+    talk.add_argument("--address", metavar="URL", help="the address of one's own server")
     talk.set_defaults(func=cmd_talk)
 
     mcp = sub.add_parser("mcp", help="expose local brain tools over stdio or HTTP")
@@ -1687,7 +1691,7 @@ def cmd_speech_model(args):
 def cmd_talk(args):
     from .talk import main as talk_main
 
-    return talk_main(args.check)
+    return talk_main(args.check or "", args.models or "", args.sign_in or "", args.access or "", args.address or "")
 
 
 def cmd_mcp(args):

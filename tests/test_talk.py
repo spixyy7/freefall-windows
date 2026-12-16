@@ -333,3 +333,81 @@ def test_stopping_answers_the_question_where_to_go(said):
         assert await going == "stopped" and t.opened == []
 
     asyncio.run(go())
+
+
+def test_the_notes_are_in_the_guide_only_when_it_has_a_memory():
+    lim = limits.parse("{}")
+    assert "memory" not in talk.guide("Mail", lim)
+    assert "There are none yet" in talk.guide("Mail", lim, notes=[])
+    text = talk.guide("Mail", lim, notes=["In WeChat, Mia {K} is Mia from work."])
+    assert "- In WeChat, Mia {K} is Mia from work." in text and "freefall_remember(note)" in text
+    t = talk.Talk({"app": "Mail", "memory": True, "notes": [" a \n b ", "", "x" * 5000]})
+    assert t.notes == ["a b", "x" * talk.NOTE_CHARS]
+    assert talk.Talk({"app": "Mail", "notes": ["a"]}).notes is None
+    with pytest.raises(ValueError):
+        talk.Talk({"app": "Mail", "memory": True, "notes": "a"})
+
+
+def test_a_note_is_kept_by_the_program_that_started_this(said):
+    async def go():
+        t = talk.Talk({"app": "Mail", "memory": True, "notes": ["old"]})
+        lines = asyncio.Queue()
+        orders = asyncio.create_task(t.orders(lines))
+
+        async def keep(answer, *what):
+            asking = asyncio.create_task(t.remember(*what))
+            await asyncio.sleep(0.01)
+            lines.put_nowait(json.dumps(dict(do="memory", id=said[-1]["id"], **answer)))
+            return await asking
+
+        assert await keep(dict(ok=True, notes=["old", "new"]), "new") == "" and t.notes == ["old", "new"]
+        assert said[-1] == {"event": "memory", "id": "m1", "add": "new", "drop": ""}
+        assert await keep(dict(ok=False, why="no"), "other") == "no" and t.notes == ["old", "new"]
+        assert await t.remember("", "") == "none", "nothing to keep is not asked about"
+        lines.put_nowait(None)
+        await orders
+
+    asyncio.run(go())
+
+
+def test_notes_the_user_changed_are_told_with_the_next_request(said):
+    t = talk.Talk({"app": "Mail", "memory": True, "notes": ["old"]})
+    t.hands, t.mind, t.client = Hands(), Mind(), object()
+    drive(t, {"do": "ask", "text": "one"}, {"do": "notes", "notes": ["mine"]}, {"do": "ask", "text": "two"}, {"do": "ask", "text": "three"})
+    assert t.mind.asked[0] == "one" and t.mind.asked[2] == "three"
+    assert "- mine" in t.mind.asked[1] and t.mind.asked[1].endswith("two")
+
+
+def test_an_ai_that_only_plans_keeps_notes_in_its_last_words(said):
+    async def go():
+        t = talk.Talk({"app": "Mail", "ai": "chatgpt", "memory": True, "notes": ["Mia is Mia K."]})
+        plans, kept = [], []
+
+        class Plans(talk.Planner):
+            async def plan(self, text):
+                plans.append(text)
+                return "Done that. REMEMBER: Leo is Leo B."
+
+        async def remember(add, drop=""):
+            kept.append((add, drop))
+            return "" if add != "bad" else "no"
+
+        t.remember = remember
+        assert await Plans(None, talk=t).ask("remember who Leo is") == "Done that. Leo is Leo B."
+        assert kept == [("Leo is Leo B.", "")] and "- Mia is Mia K." in plans[0]
+
+    asyncio.run(go())
+
+
+def test_the_tool_server_offers_only_what_the_session_has(monkeypatch):
+    from freefall import mcp
+
+    def tools():
+        return {x.name for x in asyncio.run(mcp.build(object()).list_tools())}
+
+    assert not {"freefall_use_app", "freefall_remember"} & tools()
+    monkeypatch.setenv("FREEFALL_TALK", "1:x")
+    monkeypatch.setenv("FREEFALL_TALK_TOOLS", "memory")
+    assert {"freefall_remember", "freefall_forget"} <= tools() and "freefall_use_app" not in tools()
+    monkeypatch.setenv("FREEFALL_TALK_TOOLS", "app,memory")
+    assert {"freefall_remember", "freefall_use_app"} <= tools()

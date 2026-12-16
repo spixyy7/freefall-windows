@@ -31,8 +31,9 @@ class OpenAIResponses:
     supports_images = True
     supports_audio_in = False
 
-    def __init__(self, model="gpt-6-luna", *, api_key=None, base_url="https://api.openai.com/v1"):
+    def __init__(self, model="gpt-6-luna", *, api_key=None, base_url="https://api.openai.com/v1", effort=""):
         self.model = model
+        self.effort = effort
         self.name = f"openai:{model}"
         self.api_key = api_key
         self.base_url = base_url.rstrip("/")
@@ -46,6 +47,8 @@ class OpenAIResponses:
             "store": False,
             "max_output_tokens": max_tokens,
         }
+        if self.effort:
+            body["reasoning"] = {"effort": self.effort}
         if tools:
             body["tools"] = [{"type": "function", **asdict(t)} for t in tools]
         key = self.api_key or os.environ.get("OPENAI_API_KEY")
@@ -118,4 +121,5 @@ def create(model, config):
         model,
         api_key=config.api_key("openai"),
         base_url=config.base_url("openai") or "https://api.openai.com/v1",
+        effort=config.reasoning_effort,
     )
