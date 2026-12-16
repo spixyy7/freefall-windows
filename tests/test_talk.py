@@ -227,6 +227,35 @@ def test_going_to_another_app_takes_the_request_along(monkeypatch):
     asyncio.run(go())
 
 
+def test_a_request_can_be_about_the_app_the_user_went_to(said):
+    t = Going({})
+    t.mind = Mind()
+    ask = dict(do="ask", text="make it bold")
+    drive(t, {**ask, "app": "mail.exe"}, {**ask, "app": "WINWORD"}, {**ask, "app": "WINWORD"}, {**ask, "app": ""}, ask)
+    assert t.opened == ["WINWORD"] and t.app == ""
+    first, went, stayed, kept, last = t.mind.asked
+    assert first == stayed == last == "make it bold"
+    assert went == "(The user is in WINWORD now, and so are you.)\n\nmake it bold"
+    assert kept.startswith("(The app in front is kept from you now.") and t.client is None
+    assert [e["event"] for e in said] == ["working", "done"] * 5
+
+
+def test_an_app_that_cannot_be_shared_does_not_end_the_conversation(said):
+    class Elevated(Going):
+        async def start_client(self):
+            raise RuntimeError("app: no window")
+
+    t = Elevated({})
+    t.mind = Mind()
+    drive(t, {"do": "ask", "text": "open the calculator", "app": "regedit"})
+    assert t.app == "" and t.mind.asked[0].endswith("\n\nopen the calculator") and said[-1]["event"] == "done"
+
+
+def test_a_session_for_one_app_stays_in_it(t, said):
+    drive(t, {"do": "ask", "text": "hello", "app": "Excel"})
+    assert t.app == "Mail" and t.mind.asked == ["hello"]
+
+
 def test_a_planner_changes_apps_by_its_closing_note(monkeypatch):
     async def go():
         t = Going({"Excel": dict(ok=True, app="EXCEL"), "open excel": dict(ok=True, app="EXCEL")})

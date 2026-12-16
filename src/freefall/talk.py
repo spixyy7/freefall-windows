@@ -37,6 +37,12 @@ whether the AI may, and answers with the executable to use:
 `why` is none, blocked, unlisted or no (the user said no), and `open` can name
 the apps that are open.
 
+In a conversation the user may have gone to another app since the last request.
+With "switch", a request can say which one it is about, and the AI is taken
+there first; "" is an app that is kept from it:
+
+    {"do": "ask", "text": "make it bold", "app": "WINWORD"}
+
 On stdout: ready; working; doing (lines); question (id, what); done (text);
 failed (why); trouble (why: a step the app did not take); stopped; closed (why: "esc", "app", "ai" or "error").
 
@@ -490,6 +496,8 @@ class Talk:
             if app.lower() != self.app.lower() or self.client is None:
                 await self.end_client()
                 self.app = app
+                if not app:
+                    return
                 await self.start_client()
             # Its first picture and controls are on their way.
             for _ in range(25):
@@ -573,16 +581,31 @@ class Talk:
         self.client.stdin.write(f"{'yes' if yes else 'no'} {key}\n".encode())
         await self.client.stdin.drain()
 
-    async def ask(self, text: str) -> None:
+    async def follow(self, app: str) -> str:
+        """The user is in another app than at the request before, so this one is
+        about that. Answers what the AI has to know about it."""
+        if app.lower() == self.app.lower():
+            return ""
+        try:
+            # Finished even when the user stops meanwhile, as in use_app.
+            await asyncio.shield(asyncio.create_task(self.move(app)))
+        except RuntimeError:  # it has no window that can be shared
+            self.app = ""
+        if self.app:
+            return f"(The user is in {self.app} now, and so are you.)\n\n"
+        return "(The app in front is kept from you now. Go to one with freefall_use_app if this needs an app.)\n\n"
+
+    async def ask(self, text: str, app: str | None = None) -> None:
         t = time.perf_counter()
         self.request = text
         try:
             async with self.moving:
                 pass
+            where = "" if app is None or not self.switch else await self.follow(app.removesuffix(".exe"))
             if self.client is not None:
                 await self.hands.call("request", text=text)
             async with asyncio.timeout(self.seconds):
-                reply = await self.mind.ask(text)
+                reply = await self.mind.ask(where + text if self.ai == CLAUDE else text)
             say("done", text=reply, seconds=round(time.perf_counter() - t, 1))
         except TimeoutError:
             await self.halt()
@@ -637,7 +660,8 @@ class Talk:
                     continue
                 await self.stop(tell=False)  # a new request replaces the one still running
                 say("working")
-                self.job = asyncio.create_task(self.ask(text))
+                app = order.get("app")
+                self.job = asyncio.create_task(self.ask(text, app if isinstance(app, str) else None))
         self.why = "quit"
 
     async def run(self, lines: asyncio.Queue) -> None:
