@@ -13,17 +13,18 @@
 //! none of those patterns). One action is chosen in `uia::plan_act`; never a
 //! password field.
 
-use freefall_client_core::backend::{Accessibility, AxAction};
+use freefall_client_core::backend::{Accessibility, AxAction, Focus};
 use freefall_client_core::privacy::{AxNode, TargetBinding};
 use freefall_client_core::protocol::AxElement;
 use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, CoCreateInstance};
+use windows::Win32::System::Variant::VARIANT;
 use windows::Win32::UI::Accessibility::{
     CUIAutomation, IUIAutomation, IUIAutomationCacheRequest, IUIAutomationElement, IUIAutomationExpandCollapsePattern,
     IUIAutomationInvokePattern, IUIAutomationLegacyIAccessiblePattern, IUIAutomationSelectionItemPattern,
-    IUIAutomationTogglePattern, IUIAutomationValuePattern, TreeScope_Subtree, UIA_AutomationIdPropertyId,
+    IUIAutomationTogglePattern, IUIAutomationValuePattern, TreeScope_Descendants, TreeScope_Subtree, UIA_AutomationIdPropertyId,
     UIA_BoundingRectanglePropertyId, UIA_ControlTypePropertyId, UIA_ExpandCollapsePatternId, UIA_HelpTextPropertyId,
-    UIA_InvokePatternId, UIA_IsEnabledPropertyId, UIA_IsPasswordPropertyId, UIA_LegacyIAccessiblePatternId,
-    UIA_NamePropertyId, UIA_PROPERTY_ID, UIA_ProcessIdPropertyId, UIA_SelectionItemPatternId, UIA_TogglePatternId,
+    UIA_InvokePatternId, UIA_IsDialogPropertyId, UIA_IsEnabledPropertyId, UIA_IsPasswordPropertyId, UIA_LegacyIAccessiblePatternId,
+    UIA_NamePropertyId, UIA_PROPERTY_ID, UIA_ProcessIdPropertyId, UIA_SelectionItemPatternId, UIA_TextControlTypeId, UIA_TogglePatternId,
     UIA_ValuePatternId,
 };
 use windows::core::BSTR;
@@ -47,6 +48,9 @@ const _: () = {
 /// Bounds of one read, so a huge app cannot stall the session.
 const MAX_NODES: usize = 3000;
 const MAX_DEPTH: usize = 40;
+/// A dialog that asks something says it in a few lines. One with more text
+/// than this shows a list (files to open), and those are not its question.
+const DIALOG_TEXTS: i32 = 12;
 
 fn err(what: &'static str) -> impl Fn(windows::core::Error) -> String {
     move |e| format!("uia: {what}: {e}")
@@ -173,7 +177,65 @@ fn map_rects(e: &mut UiaElement, region: [f64; 4], frame: [u32; 2]) {
     }
 }
 
+impl WinAx {
+    /// A dialog's title and its text; None when `e` is not a dialog.
+    fn dialog(&self, e: &IUIAutomationElement) -> Option<String> {
+        // SAFETY: current-property reads on an element of this thread's UIA client.
+        unsafe {
+            let says = e.GetCurrentPropertyValue(UIA_IsDialogPropertyId).ok();
+            let is = says.is_some_and(|v| bool::try_from(&v).unwrap_or(false))
+                || e.CurrentClassName().is_ok_and(|c| c == "#32770");
+            if !is {
+                return None;
+            }
+            let mut text = vec![e.CurrentName().map(|s| s.to_string()).unwrap_or_default()];
+            let texts = self
+                .uia
+                .CreatePropertyCondition(UIA_ControlTypePropertyId, &VARIANT::from(UIA_TextControlTypeId.0))
+                .and_then(|c| e.FindAll(TreeScope_Descendants, &c));
+            if let Ok(found) = texts
+                && let Ok(n @ 1..=DIALOG_TEXTS) = found.Length()
+            {
+                text.extend((0..n).filter_map(|i| Some(found.GetElement(i).ok()?.CurrentName().ok()?.to_string())));
+            }
+            text.retain(|t| !t.trim().is_empty());
+            (!text.is_empty()).then(|| text.join(" ").chars().take(400).collect())
+        }
+    }
+}
+
 impl Accessibility for WinAx {
+    fn focus(&mut self) -> Option<Focus> {
+        // SAFETY: reads on elements of this thread's UIA client.
+        unsafe {
+            let e = self.uia.GetFocusedElement().ok()?;
+            let name = |e: &IUIAutomationElement| e.CurrentName().map(|s| s.to_string()).unwrap_or_default();
+            let role = uia::role(e.CurrentControlType().ok()?.0);
+            let mut focus = Focus {
+                pid: e.CurrentProcessId().ok()? as u32,
+                role: role.to_string(),
+                title: name(&e),
+                context: None,
+                secure: e.CurrentIsPassword().map(|b| b.as_bool()).unwrap_or(true), // unknown: treat as secret
+            };
+            let types = ["field", "combobox", "document"].contains(&role);
+            let walker = self.uia.ControlViewWalker().ok()?;
+            let mut at = Some(e);
+            for _ in 0..MAX_DEPTH {
+                let Some(e) = at else { break };
+                if focus.title.trim().is_empty() && !types {
+                    focus.title = name(&e);
+                }
+                focus.context = self.dialog(&e);
+                if focus.context.is_some() {
+                    break;
+                }
+                at = walker.GetParentElement(&e).ok();
+            }
+            (types || focus.secure || !focus.title.trim().is_empty()).then_some(focus)
+        }
+    }
+
     fn tree(&mut self, target: TargetBinding, region: [f64; 4], frame: [u32; 2]) -> Result<Vec<AxNode>, String> {
         self.store.clear();
         self.last.clear();
@@ -182,7 +244,18 @@ impl Accessibility for WinAx {
         }
         // Only the target's own top-level windows: no other process is read.
         let windows = probe::windows();
-        for (hwnd, _) in winlist::paint_order(&windows, target).into_iter().rev() {
+        let mut order: Vec<isize> = winlist::paint_order(&windows, target)
+            .into_iter()
+            .rev()
+            .map(|(hwnd, _)| hwnd)
+            .collect();
+        // Windows leaves the Start menu, Search and the quick settings out of
+        // every list of windows: in front, they are known by that alone.
+        let front = probe::front_window();
+        if front != 0 && !order.contains(&front) {
+            order.push(front);
+        }
+        for hwnd in order {
             // A Store app is read from its CoreWindow: the frame around it
             // belongs to the frame host, and to_ax drops other processes' nodes.
             let (pid, root) = probe::owner_of(probe::hwnd(hwnd));

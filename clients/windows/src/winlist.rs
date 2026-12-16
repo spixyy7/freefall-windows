@@ -182,6 +182,12 @@ pub fn first_window(candidates: &[isize], fallback: isize) -> isize {
     candidates.iter().copied().find(|h| *h != 0).unwrap_or(fallback)
 }
 
+/// The desktop, the taskbar, its icons and the windows they open: Windows' own
+/// controls, which are there whichever app is in front. A folder is not.
+pub fn is_shell(program: Option<&str>, class: &str) -> bool {
+    program.is_some_and(|p| exe_matches(p, "explorer")) && class != "CabinetWClass"
+}
+
 /// `--private NAME`: the executable's file stem, case-insensitive
 /// (`notepad`, `Notepad.exe` and a full path all match notepad.exe).
 pub fn exe_matches(image_path: &str, name: &str) -> bool {
@@ -230,6 +236,15 @@ mod tests {
 
     fn area(parts: &[[i32; 4]]) -> i32 {
         parts.iter().map(|p| (p[2] - p[0]) * (p[3] - p[1])).sum()
+    }
+
+    #[test]
+    fn the_taskbar_is_the_shells_and_a_folder_is_not() {
+        assert!(is_shell(Some("explorer.exe"), "Shell_TrayWnd"));
+        assert!(is_shell(Some("explorer.exe"), "Progman"));
+        assert!(!is_shell(Some("explorer.exe"), "CabinetWClass"));
+        assert!(!is_shell(Some("chrome.exe"), "Shell_TrayWnd"), "any program can take the name");
+        assert!(!is_shell(None, "Shell_TrayWnd"));
     }
 
     #[test]

@@ -5,7 +5,7 @@
 use std::ffi::c_void;
 
 use freefall_client_core::privacy::{ProcessProbe, WindowInfo};
-use windows::Win32::Foundation::{CloseHandle, FILETIME, HANDLE, HWND, LPARAM, RECT, WAIT_TIMEOUT};
+use windows::Win32::Foundation::{CloseHandle, FILETIME, HANDLE, HWND, LPARAM, POINT, RECT, WAIT_TIMEOUT};
 use windows::Win32::Graphics::Gdi::{GetWindowRgnBox, RGN_ERROR};
 use windows::Win32::Graphics::Dwm::{DWMWA_CLOAKED, DWMWA_EXTENDED_FRAME_BOUNDS, DwmGetWindowAttribute};
 use windows::Win32::System::Threading::{
@@ -13,9 +13,9 @@ use windows::Win32::System::Threading::{
     QueryFullProcessImageNameW, WaitForSingleObject,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    EnumChildWindows, EnumWindows, GWL_EXSTYLE, GetClassNameW, GetWindowLongPtrW, GetWindowRect,
-    GetWindowThreadProcessId, IsIconic, IsWindowVisible, WS_EX_APPWINDOW, WS_EX_LAYERED, WS_EX_NOREDIRECTIONBITMAP,
-    WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT,
+    EnumChildWindows, EnumWindows, GA_ROOT, GWL_EXSTYLE, GetAncestor, GetClassNameW, GetForegroundWindow,
+    GetWindowLongPtrW, GetWindowRect, GetWindowThreadProcessId, IsIconic, IsWindowVisible, WS_EX_APPWINDOW,
+    WS_EX_LAYERED, WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WindowFromPoint,
 };
 use windows::core::{BOOL, PWSTR};
 
@@ -81,6 +81,46 @@ pub fn image_path(pid: u32) -> Option<String> {
     // SAFETY: buf holds len u16s; len is updated to the written length.
     unsafe { QueryFullProcessImageNameW(p.0, PROCESS_NAME_WIN32, PWSTR(buf.as_mut_ptr()), &mut len) }.ok()?;
     Some(String::from_utf16_lossy(&buf[..len as usize]))
+}
+
+/// The file name of a process's program, `chrome.exe`.
+pub fn program(pid: u32) -> Option<String> {
+    image_path(pid).map(|p| p.rsplit(['\\', '/']).next().unwrap_or(&p).to_string())
+}
+
+/// The process of the app in front (a Store app: the app, not the frame
+/// host) and its program's name without ".exe".
+pub fn front() -> Option<(u32, String)> {
+    // SAFETY: a plain read; null while no window is in front.
+    let h = unsafe { GetForegroundWindow() };
+    if h.0.is_null() {
+        return None;
+    }
+    let (pid, _) = owner_of(h);
+    let name = program(pid)?;
+    Some((pid, name.strip_suffix(".exe").map(str::to_string).unwrap_or(name)))
+}
+
+/// The window in front, raw.
+pub fn front_window() -> isize {
+    // SAFETY: a plain read; null while no window is in front.
+    unsafe { GetForegroundWindow() }.0 as isize
+}
+
+/// What a point on the screen belongs to: the process of the top-level window
+/// there, that window's class, and its program's name.
+pub fn at(x: f64, y: f64) -> Option<(u32, String, Option<String>)> {
+    let point = POINT {
+        x: x.floor() as i32,
+        y: y.floor() as i32,
+    };
+    // SAFETY: plain queries; a stale or null handle is sorted out below.
+    let root = unsafe { GetAncestor(WindowFromPoint(point), GA_ROOT) };
+    if root.0.is_null() {
+        return None;
+    }
+    let (pid, _) = owner_of(root);
+    Some((pid, class_name(root), program(pid)))
 }
 
 pub fn hwnd(raw: isize) -> HWND {

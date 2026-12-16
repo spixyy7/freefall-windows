@@ -225,6 +225,50 @@ fn combo(rest: &str) -> Result<Vec<String>, String> {
     Ok(keys)
 }
 
+/// Typing, pasting, or a key that types or confirms, as opposed to one that
+/// only moves on (Tab, Escape, the arrows, a menu's shortcut).
+pub fn enters_text(line: &Line) -> bool {
+    let keys = match line {
+        Line::Type { text } => return !text.is_empty(),
+        Line::Press { keys } => same_keys(keys.iter().map(String::as_str)),
+        Line::Hold { key } => same_keys(std::iter::once(key.as_str())),
+        _ => return false,
+    };
+    let chord = keys.iter().any(|k| ["control", "option", "cmd"].contains(&k.as_str()));
+    keys.iter().any(|k| match k.as_str() {
+        "return" | "insert" => true,
+        "v" => true,
+        "space" => !chord,
+        k => !chord && k.chars().count() == 1,
+    })
+}
+
+/// A combination whichever way it is written: `Ctrl+Alt+K` and `alt+control+k`
+/// are one. For comparing, never for pressing.
+pub fn same_keys<'a>(keys: impl Iterator<Item = &'a str>) -> Vec<String> {
+    let mut out: Vec<String> = keys
+        .map(|k| {
+            let k = k.trim().to_lowercase();
+            let k = match k.strip_prefix("right") {
+                Some(side) if ["control", "ctrl", "alt", "option", "shift", "cmd"].contains(&side) => side.to_string(),
+                _ => k,
+            };
+            match k.as_str() {
+                "ctrl" => "control",
+                "alt" => "option",
+                "win" | "super" | "meta" | "command" => "cmd",
+                "esc" => "escape",
+                "enter" => "return",
+                other => other.strip_prefix("arrow").unwrap_or(other),
+            }
+            .to_string()
+        })
+        .collect();
+    out.sort();
+    out.dedup();
+    out
+}
+
 /// Other names the brain accepts for a verb and sends on unchanged.
 fn canonical(verb: &str) -> &str {
     match verb {

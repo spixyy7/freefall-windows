@@ -6,7 +6,7 @@ use std::cell::RefCell;
 use std::collections::HashMap;
 use std::rc::Rc;
 
-use crate::backend::{Accessibility, AxAction, Backends, Capture, Frame, Input};
+use crate::backend::{Accessibility, AxAction, Backends, Capture, Focus, Frame, Input};
 use crate::plan::{Held, PlannedEvent};
 use crate::privacy::{AxNode, CapturePlan, ProcessProbe, TargetBinding, WindowInfo};
 use crate::protocol::{AxElement, DisplayInfo, Mode};
@@ -20,6 +20,8 @@ pub struct FakeCapture {
     pub windows: Vec<WindowInfo>,
     /// The owner the next frames report (Private mode). None = full screen.
     pub owner: Option<TargetBinding>,
+    /// The app in front, for free mode.
+    pub front: Rc<RefCell<Option<(TargetBinding, String)>>>,
     pub grabs: Rc<RefCell<u32>>,
 }
 
@@ -35,6 +37,7 @@ impl FakeCapture {
             },
             windows: Vec::new(),
             owner: None,
+            front: Rc::default(),
             grabs: Rc::new(RefCell::new(0)),
         }
     }
@@ -47,6 +50,9 @@ impl Default for FakeCapture {
 }
 
 impl Capture for FakeCapture {
+    fn front(&self) -> Option<(TargetBinding, String)> {
+        self.front.borrow().clone()
+    }
     fn displays(&self) -> Vec<DisplayInfo> {
         vec![self.display.clone()]
     }
@@ -80,9 +86,13 @@ pub struct FakeAccessibility {
     pub tree: Rc<RefCell<Vec<AxNode>>>,
     pub acted: Rc<RefCell<Vec<(String, AxAction)>>>,
     pub reads: Rc<RefCell<Vec<TargetBinding>>>,
+    pub focus: Rc<RefCell<Option<Focus>>>,
 }
 
 impl Accessibility for FakeAccessibility {
+    fn focus(&mut self) -> Option<Focus> {
+        self.focus.borrow().clone()
+    }
     fn tree(&mut self, target: TargetBinding, _region: [f64; 4], _frame: [u32; 2]) -> Result<Vec<AxNode>, String> {
         self.reads.borrow_mut().push(target);
         Ok(self.tree.borrow().clone())
@@ -176,10 +186,12 @@ impl ProcessProbe for FakeProbe {
 
 /// Handles to inspect the fakes after they are boxed into `Backends`.
 pub struct FakeHandles {
+    pub front: Rc<RefCell<Option<(TargetBinding, String)>>>,
     pub grabs: Rc<RefCell<u32>>,
     pub tree: Rc<RefCell<Vec<AxNode>>>,
     pub acted: Rc<RefCell<Vec<(String, AxAction)>>>,
     pub ax_reads: Rc<RefCell<Vec<TargetBinding>>>,
+    pub focus: Rc<RefCell<Option<Focus>>>,
     pub posted: Rc<RefCell<Vec<(Mode, PlannedEvent)>>>,
     pub held: Rc<RefCell<Held>>,
     pub released: Rc<RefCell<Vec<Vec<String>>>>,
@@ -204,10 +216,12 @@ pub fn backends(target: Option<TargetBinding>) -> (Backends, FakeHandles) {
     let ax = FakeAccessibility::default();
     let input = FakeInput::default();
     let handles = FakeHandles {
+        front: capture.front.clone(),
         grabs: capture.grabs.clone(),
         tree: ax.tree.clone(),
         acted: ax.acted.clone(),
         ax_reads: ax.reads.clone(),
+        focus: ax.focus.clone(),
         posted: input.posted.clone(),
         held: input.held.clone(),
         released: input.released.clone(),

@@ -55,6 +55,9 @@ pub struct Veil {
     pub never: Vec<String>,
     /// When set, everything else is hidden too.
     pub only: Option<Vec<String>>,
+    /// Seen, but never acted on (`--free`): the program that asks the user
+    /// and holds the limits must not be answered or changed by the agent.
+    pub hands_off: Vec<String>,
 }
 
 impl Veil {
@@ -68,6 +71,15 @@ impl Veil {
         let p = bare(p);
         let listed = |l: &[String]| l.iter().any(|n| bare(n) == p);
         listed(&self.never) || self.only.as_ref().is_some_and(|o| !listed(o))
+    }
+
+    /// A program the agent may not press, type or scroll in.
+    pub fn bars(&self, program: Option<&str>) -> bool {
+        let off = Veil {
+            never: self.hands_off.clone(),
+            ..Veil::default()
+        };
+        self.hides(program) || off.hides(program)
     }
 }
 

@@ -5,6 +5,8 @@
 //!                  [--mode dry-run|background|drive] [--private NAME] [--seconds N]
 //!                  [--stay [--ask]] [--whole [--never "A|B"] [--only "A|B"]]
 //!                  [--no-frame]
+//!                  [--free --whole --stay --ask [--never ..] [--only ..] [--hands-off "A|B"]
+//!                  [--reserved "Control+T|.."]]
 //! ```
 //!
 //! Dry-run is the default. `--fake` uses the fake backends (fixture frame,
@@ -42,6 +44,12 @@ pub struct Args {
     /// With `--private`: the picture holds the whole display, without the
     /// programs named here. Commands still reach only the private app.
     pub whole: Option<Veil>,
+    /// The agent uses the whole screen with the user's own pointer and
+    /// keyboard (drive mode). This is the consent: the program that passes it
+    /// has asked the user, answers confirmations and shows what goes on.
+    pub free: bool,
+    /// With `--free`: combinations it never presses (`Control+T`).
+    pub reserved: Vec<Vec<String>>,
     /// The frame Windows draws around what is being captured. Off only for a
     /// program that shows in its own way that the screen is shared.
     pub frame: bool,
@@ -62,6 +70,8 @@ pub fn parse_args(args: &[String]) -> Result<Args, String> {
         stay: false,
         ask: false,
         whole: None,
+        free: false,
+        reserved: Vec::new(),
         frame: true,
     };
     let mut veil = Veil::default();
@@ -81,20 +91,30 @@ pub fn parse_args(args: &[String]) -> Result<Args, String> {
             "--no-frame" => a.frame = false,
             "--never" => veil.never = names(&value()?),
             "--only" => veil.only = Some(names(&value()?)),
+            "--free" => a.free = true,
+            "--reserved" => {
+                a.reserved = names(&value()?).iter().map(|c| crate::lines::same_keys(c.split('+'))).collect()
+            }
+            "--hands-off" => veil.hands_off = names(&value()?),
             "--help" | "-h" => return Err(USAGE.into()),
             other => return Err(format!("unknown argument {other}\n{USAGE}")),
         }
     }
-    // TODO(drive): drive stays refused until (1) a consent flow exists and
-    // (2) the drive fixes from the #55 review have run on a real Windows
-    // desktop: held keys left out of the modifier guard and released on Esc
-    // twice, takeover, a cut-short SendInput and exit (plan::Held,
-    // Input::release_all, Client's Drop); takeover firing while a batch runs
-    // (Client::poll_user before every command); drive points and keys
-    // refused outside the target in Private mode (keys::require_on_target).
-    // All are built and tested with fakes; none has run on Windows yet.
+    // Drive is reached through --free only, whose caller has the user's
+    // consent and their answers. On its own it has neither.
     if a.mode == Mode::Drive {
         return Err("drive mode needs the app's consent flow, which this headless client does not have".into());
+    }
+    if a.free {
+        if a.private.is_some() || a.mode != Mode::DryRun {
+            return Err("--free has no --private app and no --mode of its own".into());
+        }
+        if !(a.stay && a.ask && a.whole.is_some()) {
+            return Err("--free goes with --whole, --stay and --ask".into());
+        }
+        a.mode = Mode::Drive;
+    } else if !veil.hands_off.is_empty() || !a.reserved.is_empty() {
+        return Err("--hands-off and --reserved go with --free".into());
     }
     if a.text.as_ref().is_some_and(|text| text.trim().is_empty()) {
         return Err("--text needs a non-empty request".into());
@@ -106,7 +126,7 @@ pub fn parse_args(args: &[String]) -> Result<Args, String> {
         return Err("--ask goes with --stay".into());
     }
     if a.whole.is_some() {
-        if a.private.is_none() {
+        if a.private.is_none() && !a.free {
             return Err("--whole goes with --private NAME, the app it acts in".into());
         }
         a.whole = Some(veil);
@@ -116,7 +136,7 @@ pub fn parse_args(args: &[String]) -> Result<Args, String> {
     Ok(a)
 }
 
-pub const USAGE: &str = "usage: --fake [--brain URL] [--text TEXT] [--mode dry-run|background|guide] [--private NAME] [--seconds N] [--stay [--ask]] [--whole [--never \"A|B\"] [--only \"A|B\"]] [--no-frame]";
+pub const USAGE: &str = "usage: --fake [--brain URL] [--text TEXT] [--mode dry-run|background|guide] [--private NAME] [--seconds N] [--stay [--ask]] [--whole [--never \"A|B\"] [--only \"A|B\"]] [--no-frame] [--free --whole --stay --ask [--hands-off \"A|B\"] [--reserved \"Control+T\"]]";
 
 /// The fake app instance `--private` binds to in fake runs.
 pub const FAKE_TARGET: TargetBinding = TargetBinding {
@@ -217,6 +237,9 @@ pub fn run_with_output(
         cfg.confirm = ConfirmPolicy::Ask;
     }
     cfg.whole = a.whole.is_some();
+    cfg.free = a.free;
+    cfg.reserved = a.reserved.clone();
+    cfg.drive_consent = a.free;
     if let Some(name) = &a.private {
         // Select once. Capture still checks the bound instance on every frame.
         let display = if cfg.platform.as_deref() == Some("windows") {
@@ -242,7 +265,7 @@ pub fn run_with_output(
     output(format!("session {} with {}", created.session, created.brain));
     c.capture_once()?;
     let outcome = match &a.text {
-        None if a.stay => stay_connected(&mut c, &mut output, a.ask.then(answers_on_stdin)),
+        None if a.stay => stay_connected(&mut c, &mut output, a.ask.then(answers_on_stdin), refresh(a.free)),
         None => Ok(()), // a connection check
         Some(text) => {
             c.send_text(text)?;
@@ -265,13 +288,20 @@ pub fn run_with_output(
     outcome
 }
 
+/// How often the brain gets a new frame. With the whole screen in hand every
+/// press can bring something new to the front.
+fn refresh(free: bool) -> Duration {
+    Duration::from_millis(if free { 500 } else { 1000 })
+}
+
 /// Answer the brain until the user presses Esc twice or the Private-mode app
-/// closes, refreshing the frame every second. Lines go out as they come, and
+/// closes, sending a frame every `refresh`. Lines go out as they come, and
 /// nothing piles up over a long session.
 fn stay_connected<T: Transport>(
     c: &mut Client<T>,
     output: &mut impl FnMut(String),
     answers: Option<Receiver<(String, bool)>>,
+    refresh: Duration,
 ) -> Result<(), String> {
     let mut last_frame = Instant::now();
     loop {
@@ -299,7 +329,7 @@ fn stay_connected<T: Transport>(
         if c.stopped() {
             return Ok(());
         }
-        if last_frame.elapsed() >= Duration::from_secs(1) {
+        if last_frame.elapsed() >= refresh {
             c.capture_once()?;
             last_frame = Instant::now();
         }
@@ -384,6 +414,26 @@ mod tests {
 
     fn s(v: &[&str]) -> Vec<String> {
         v.iter().map(|x| x.to_string()).collect()
+    }
+
+    #[test]
+    fn free_is_the_only_way_to_drive_and_needs_somebody_to_ask() {
+        let free = ["--free", "--whole", "--stay", "--ask"];
+        let a = parse_args(&s(&[&free[..], &["--never", "KeePass", "--hands-off", "SpaleVoice"]].concat())).unwrap();
+        assert!(a.free && a.mode == Mode::Drive);
+        let veil = a.whole.unwrap();
+        assert!(veil.hides(Some("keepass.exe")) && veil.bars(Some("keepass.exe")));
+        assert!(!veil.hides(Some("SpaleVoice.exe")) && veil.bars(Some("SpaleVoice.exe")), "seen, not touched");
+        assert!(!veil.bars(Some("chrome.exe")) && veil.bars(None));
+        for i in 1..free.len() {
+            let mut without = free.to_vec();
+            without.remove(i);
+            assert!(parse_args(&s(&without)).is_err(), "{without:?}");
+        }
+        for more in [["--private", "Excel"], ["--mode", "background"]] {
+            assert!(parse_args(&s(&[&free[..], &more].concat())).is_err(), "{more:?}");
+        }
+        assert!(parse_args(&s(&["--private", "Excel", "--whole", "--hands-off", "A"])).is_err());
     }
 
     #[test]
@@ -477,7 +527,7 @@ mod tests {
             }
         }));
         let mut lines = Vec::new();
-        assert_eq!(stay_connected(&mut c, &mut |l| lines.push(l), None), Ok(()));
+        assert_eq!(stay_connected(&mut c, &mut |l| lines.push(l), None, refresh(false)), Ok(()));
         assert!(c.stopped());
         assert!(
             lines[0].starts_with("c_1 ok=true") && lines[1].starts_with("c_2 ok=true"),
@@ -547,7 +597,7 @@ mod tests {
         let (tx, rx) = channel();
         drop(tx); // the program that asks has gone
         let mut lines = Vec::new();
-        assert_eq!(stay_connected(&mut c, &mut |l| lines.push(l), Some(rx)), Ok(()));
+        assert_eq!(stay_connected(&mut c, &mut |l| lines.push(l), Some(rx), refresh(false)), Ok(()));
         assert_eq!(lines, ["ask k1 press #1 (button \"Send\")"]);
         assert_eq!(
             parse_args(&s(&["--mode", "background", "--private", "FixtureApp"]))

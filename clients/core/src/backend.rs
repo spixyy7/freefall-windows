@@ -17,6 +17,11 @@ pub struct Frame {
 }
 
 pub trait Capture {
+    /// Free mode: the app in front and its program's name, when the agent may
+    /// act in it. None when it may not, or where a client cannot tell.
+    fn front(&self) -> Option<(TargetBinding, String)> {
+        None
+    }
     /// Re-read the display layout before bounds are used for a frame
     /// (#748). Default: no-op for backends that already read live
     /// coordinates (X11) or cannot change (portal snapshots). The session
@@ -40,7 +45,25 @@ pub enum AxAction {
     Insert(String),
 }
 
+/// The control the keyboard goes to now, in whichever app that is.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Focus {
+    pub pid: u32,
+    pub role: String,
+    /// Its name, or that of what it is in. Empty for an unnamed text field.
+    pub title: String,
+    /// The title and text of the dialog it is in.
+    pub context: Option<String>,
+    /// A password field.
+    pub secure: bool,
+}
+
 pub trait Accessibility {
+    /// Free mode: what has the keyboard. None where a client cannot tell, or
+    /// when a control has no name to go by.
+    fn focus(&mut self) -> Option<Focus> {
+        None
+    }
     /// The bound target's accessibility tree, rects in pixels of the frame
     /// that shows `region` at `frame` size. Reads only that process.
     /// Windows: UI Automation. Linux: AT-SPI.
@@ -51,6 +74,10 @@ pub trait Accessibility {
 }
 
 pub trait Input {
+    /// Free mode: where the mouse is, in global points.
+    fn pointer(&self) -> Option<[f64; 2]> {
+        None
+    }
     /// `input_backend` in session.create.
     fn name(&self) -> &'static str;
     /// Post events. Background mode delivers to `target` only (no pointer

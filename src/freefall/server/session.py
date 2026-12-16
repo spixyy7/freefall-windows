@@ -26,7 +26,7 @@ from ..brain.prompt import BACKGROUND_HINT
 from ..commands import PIXELS
 from ..config import split_spec
 from ..platforms import PLATFORMS, resolve_platform  # `platform` in session.create (platforms.py)
-from ..capture.ring import FrameRing
+from ..capture.ring import FrameRing, shows_after
 from ..clock import SessionClock
 from ..commands import MAX_TYPE_CHARS, quote
 from ..decide import Question, get_decider
@@ -45,6 +45,8 @@ from . import routines
 HEADER = struct.Struct(">BdI")
 ACTION_TIMES_KEPT = 200
 MODES = {"dry-run", "background", "drive", "guide"}
+SETTLE_LOOK_S = 0.25  # an app needs this long to show what a line did to it
+LOOK_WAIT_S = 2.0  # the most a look waits for a frame from after that
 GUIDE_HISTORY = 6  # earlier question/answer pairs a Guide follow-up sees
 # Planners with a local process to start before the first request (Codex's
 # app-server). HTTP providers already reuse one pooled connection.
@@ -291,6 +293,8 @@ class Session:
         # The client's OS from session.create (macos, windows, linux); None
         # until a client names one: the brain's own OS (platforms.py).
         self.platform = None
+        self.acted_at = None  # when the last line ran: (session clock, client clock)
+        self.direct = None  # the lines a caller sent itself (`act`), while they run
         self.app_notes = getattr(cfg, "app_notes", True)  # per-app notes in the prompt
         self.last_error = None
         self.capabilities = set()
@@ -704,6 +708,9 @@ class Session:
                         self.mode = "dry-run"
             case "computer.command.results":
                 for r in d["results"]:
+                    at = r.get("at")
+                    if isinstance(at, (int, float)) and not isinstance(at, bool) and math.isfinite(at):
+                        self.acted_at = (self.clock.now(), float(at))
                     if r["cmd_id"] == getattr(self, "cmd_id", None):
                         self.resolve(r["cmd_id"], r)
             case "confirm.reply":
@@ -738,9 +745,10 @@ class Session:
             case "ax.result":
                 self.resolve(d["query_id"], d)
             case "ax.elements":
-                # Only from a client bound to one target app: its tables hold
-                # that app's elements and nothing else (PROTOCOL.md).
-                if not self.target_app or self.local:
+                # Only from a client bound to one target app, whose tables hold
+                # that app's elements and nothing else (PROTOCOL.md), or from
+                # one the user gave the whole screen: the app in front then.
+                if not self.lists_elements:
                     raise ValueError("element tables need a client with a target app")
                 self.elements.receive(d)
             case "task.activate" | "task.dismiss" | "task.finish":
@@ -821,6 +829,19 @@ class Session:
         """Frames show only the target app's windows (Private mode)."""
         return bool(self.target_app) and self.capture_mode == "app" and not self.local
 
+    @property
+    def lists_elements(self):
+        """The client sends element tables: of the one app it is bound to, or
+        of the app in front when the user lets the agent use the whole screen
+        (capability `ax.front`, which counts only with drive consent)."""
+        return not self.local and bool(self.target_app or self.names_focus)
+
+    @property
+    def names_focus(self):
+        """Whether the client tells what has the keyboard in whatever app is
+        in front (client.state `ax_focus` with every frame)."""
+        return not self.local and "ax.front" in self.capabilities and self.consent
+
     def pointer(self):
         """The pointer lane, only for a remote client capturing one target app
         (Private mode). Screen capture and local sessions never get one.
@@ -861,7 +882,7 @@ class Session:
             printer=lambda _: None,
             # The pointer lane clicks (never in Guide) and works from crops of the picture.
             pointer=None if guide or blind else self.pointer(),
-            elements=self.elements if self.target_app and not self.local else None,
+            elements=self.elements if self.lists_elements else None,
             app_notes=AppNotes.in_data_dir(cfg.data_dir) if self.app_notes and getattr(cfg, "data_dir", "") else None,
             telemetry=self.telemetry,
             config=BrainConfig(
@@ -999,6 +1020,18 @@ class Session:
             b.recording = Recording(t.title, self.target_app)
         self.job = asyncio.create_task(self.plan(b, t, routine))
         return self.describe(t)
+
+    async def shown(self):
+        """The newest frame, and not one from before the last line that ran
+        had its effect: a caller that acts and looks at once would see the
+        screen as it was, and do the same thing again. Windows client only: it
+        sends a frame at least once a second, changed or not."""
+        if self.platform == "windows" and not self.local and self.acted_at is not None:
+            t, client_t = self.acted_at
+            await self.ring.wait_for(
+                lambda f: shows_after(f, t + SETTLE_LOOK_S, client_t + SETTLE_LOOK_S), LOOK_WAIT_S
+            )
+        return self.ring.newest()
 
     async def fresh(self):
         if self.fresh_after is not None:
@@ -1250,7 +1283,7 @@ class Session:
                     grounder = None
             ax = self.ax_query if "ax.query" in self.capabilities else None
             decider = get_decider(cfg.decider, cfg)
-            elements = self.elements if self.target_app and not self.local else None
+            elements = self.elements if self.lists_elements else None
             resolver = Resolver(ax, grounder, self.ring.newest, chooser=decider, elements=elements)
             agent = LiveAgent(self, backend, resolver, decider, speak=speak)
             await agent.start()
@@ -1468,7 +1501,9 @@ class Session:
             case "observe":
                 if not await self.ring.wait_first():
                     raise ValueError("no screen frame")
-                f = self.ring.newest()
+                if self.direct is not None and not self.direct.done():
+                    await asyncio.wait({self.direct}, timeout=5)  # asked for together with the act
+                f = await self.shown()
                 seen = dict(
                     jpeg=f.b64(),
                     seq=f.seq,
@@ -1480,7 +1515,7 @@ class Session:
                     del seen["jpeg"]
                 # The target app's controls, as the planner gets them, so the
                 # caller can name one (press #N) instead of guessing a point.
-                if self.target_app and not self.local:
+                if self.lists_elements:
                     table = await self.elements.wait_for(f.seq, f.width, f.height)
                     seen["elements"] = table.lines() if table else []
                 return seen
@@ -1530,7 +1565,7 @@ class Session:
                     await self.fresh()
                     return await self.brain().raw(args["lines"])
 
-                self.job = asyncio.create_task(act())
+                self.job = self.direct = asyncio.create_task(act())
                 try:
                     return await self.job
                 except asyncio.CancelledError:

@@ -96,6 +96,18 @@ RETARGET_POLL_S = 0.05
 TEXT_ROLES = {"AXTextField", "AXTextArea", "AXSearchField", "AXComboBox", "field", "combobox"}
 
 
+def edits_in_place(cmd: Command) -> bool:
+    """A press that only edits the text field it is in: select all, copy,
+    paste, undo, the deleting keys and moves along the text."""
+    if cmd.verb != "press":
+        return False
+    keys = set(cmd.args["keys"])
+    rest = keys - {"shift"}
+    if rest & {"cmd", "control"}:
+        return len(rest) == 2 and bool(rest & {"a", "c", "x", "v", "z", "y"})
+    return len(rest) == 1 and bool(rest & {"delete", "forwarddelete", "left", "right", "home", "end"})
+
+
 def moves_focus(cmd: Command) -> bool:
     """A line after which keyboard focus may be somewhere else: the client's
     last focus report no longer counts until a newer one arrives."""
@@ -771,6 +783,8 @@ class Brain:
                 self._focus = a.get("element")
             elif v == "type":
                 pass  # typing stays in the focused element
+            elif edits_in_place(cmd) and self._focus and self._focus.get("role") in TEXT_ROLES:
+                pass  # so does editing in a text field
             elif v in ("el_press", "click", "double") or focus_key:
                 # A text field keeps focus once clicked; a button may open a
                 # dialog whose default button takes it.

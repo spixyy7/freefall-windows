@@ -1,7 +1,9 @@
 """Per-run bridge from the streaming planner to an acknowledging client."""
 
+import asyncio
 import base64
 import math
+import time
 import uuid
 from contextlib import suppress
 from io import BytesIO
@@ -13,10 +15,10 @@ from ..act.executor import Executor, ExecResult
 from ..brain.loop import STOPPED_BEFORE_SEND, Brain
 from ..clock import ActionTiming
 from ..commands import COORD_VERBS, ELEMENT_REF_VERBS, GUIDE_VERBS, MUTATING, Command, describe_command, parse_line
-from ..commands import command_element, element_dialog, element_names
+from ..commands import command_element, element_describe, element_dialog, element_names
 from ..elements import _clean_text
 from ..act.keys import normalize_key
-from ..safety.gate import MODIFIER_KEYS, SafetyGate, Verdict, _unside
+from ..safety.gate import MODIFIER_KEYS, SafetyGate, Verdict, _unside, leaves_field_at, presses_focus
 from ..tasks.routines import Recording
 
 
@@ -124,6 +126,14 @@ class WireGate(SafetyGate):
 
         self.held = session.held
         self.line = session.typed_line
+        self.lands = {}  # id of a line that names no target -> the elements it lands on
+
+    async def assess(self, cmd, *args, **kw):
+        if kw.get("targets") and command_element(cmd) is None:
+            if len(self.lands) > 100:
+                self.lands.clear()  # lines that were planned and never sent
+            self.lands[id(cmd)] = list(kw["targets"])
+        return await super().assess(cmd, *args, **kw)
 
     def reported_held(self) -> set[str]:
         """Keys the client says are down (client.state `held`), named as the
@@ -159,6 +169,8 @@ class WireGate(SafetyGate):
             if verdict.reason.startswith("target is ")
             else (verdict.reason if verdict.reason.startswith("the focused element") else "")
         )
+        if not target and (lands := self.lands.get(id(cmd))):
+            target = element_describe(lands[0])
         what = f"{cmd.raw} ({target})" if target else describe_command(cmd)
         approved = await s.request(
             key,
@@ -183,6 +195,8 @@ class WireGate(SafetyGate):
         if why is None and v.action == "confirm":
             el = command_element(cmd)
             about = [v.reason, *(element_names(el) if el else []), element_dialog(el) if el else ""]
+            for hit in self.lands.get(id(cmd), []):
+                about += [*element_names(hit), element_dialog(hit)]
             if el is None:
                 # A key, a point or plain typing names no target. What the
                 # user asked for says what it is most likely about.
@@ -367,8 +381,18 @@ RECOVERY_HINTS = {
     "does. Click it by its position, or type into it with type #N; if it really needs focus, say so with say "
     "and ask the user to switch to Drive mode.",
 }
+# The same for a client that has the whole screen in Drive mode: it checks
+# where a line would land before it sends anything.
+DRIVE_HINTS = {
+    "came_to_front": "that window was behind, and is in front now. Look again, then click.",
+    "not_in_front": "that window is behind the one in front. Click its button on the taskbar first, then look again.",
+    "kept_from_you": "the user keeps that program from you. Do not try it again: do the rest without it, or say so.",
+    "password_field": "a password field has the focus, and passwords are left to the user. Ask them to type it.",
+    "reserved_keys": "that shortcut belongs to the program that runs you. Use a menu or a button for it instead.",
+}
 MAX_RECOVERIES = 2  # refusals in a row before the task stops
 FOCUS_REPORT_LAG_S = 1.2  # a client.state this long after a focus move reflects it
+FOCUS_WAIT_S = 3.0  # how long a line that presses the focused control waits for that report
 
 
 def _cmd_serial(cmd_id) -> int:
@@ -380,9 +404,9 @@ def _cmd_serial(cmd_id) -> int:
 
 def recoverable(error, mode):
     """The planner hint for a client refusal it may recover from, else None."""
-    if not isinstance(error, str) or mode not in ("background", "dry-run"):
+    if not isinstance(error, str) or mode not in ("background", "dry-run", "drive"):
         return None
-    return RECOVERY_HINTS.get(error.split(":")[0].strip())
+    return (DRIVE_HINTS if mode == "drive" else RECOVERY_HINTS).get(error.split(":")[0].strip())
 
 
 def client_to_session(at, frame):
@@ -458,7 +482,57 @@ class SessionBrain(Brain):
             el["dialog"] = context
         return el
 
-    async def _dispatch(self, cmd, timing, frame, assessment=None, plan=None):
+    async def _name_focus(self, cmd, frame, assessment, plan):
+        """What Space, Return or text with a space would press, from a client
+        that tells it for whatever app is in front. The lines before this one
+        have run (a shortcut opened a search box, say), so its next report
+        answers what could not be known when this line was planned, and the
+        user need not be asked. Without an answer the gate asks, as ever."""
+        s = self.executor.s
+        if not s.names_focus or not presses_focus(cmd) or command_element(cmd):
+            return assessment, plan
+        now = plan is None  # planned here, in order: nothing was planned after it
+        plan = self._plan(cmd) if now else plan
+        if not plan["targets"]:
+            until = time.monotonic() + FOCUS_WAIT_S
+            while (f := self.client_focus()) is None and time.monotonic() < until:
+                if self.interrupted.is_set() or self.killswitch.stopped:
+                    break
+                await asyncio.sleep(0.05)
+            if f is not None:
+                plan = {**plan, "targets": [f]}
+                if now and cmd.verb == "type" and leaves_field_at(cmd.args["text"]) < 0:
+                    self._focus = f  # typing stays where it is
+                if assessment is not None:
+                    assessment.cancel()
+                    assessment = None
+        if assessment is None:
+            context = f"Task: {self.task}\nRecent: {'; '.join(self.confirmed[-4:])}"
+            assessment = asyncio.ensure_future(self.gate.assess(cmd, frame, context, **plan))
+        return assessment, plan
+
+    async def _once_in_front(self, cmd, timing, frame):
+        """A click on a window behind brought that window to the front and
+        pressed nothing. Now its controls are known, so the same click is
+        checked against them and sent. False when the screen it was meant for
+        is another one now: then the planner looks again."""
+        s = self.executor.s
+        seen = await s.shown()
+        same = (seen.width, seen.height, seen.meta.get("display")) == (
+            frame.width,
+            frame.height,
+            frame.meta.get("display"),
+        )
+        if not same or self.interrupted.is_set() or self.killswitch.stopped:
+            return False
+        self.table = await self.elements.wait_for(seen.seq, seen.width, seen.height)
+        self.confirmed.pop()  # the line is told of once, by how it ends
+        self.feedback.pop()
+        t = self.clock.now()
+        await self._dispatch(cmd, ActionTiming(timing.turn, timing.index, cmd.raw, seen.t, t, t, t, t), seen, again=True)
+        return True
+
+    async def _dispatch(self, cmd, timing, frame, assessment=None, plan=None, again=False):
         if cmd.verb == "point" or self.refuses(cmd):
             # Not sent to the client: the pointer lane returns lines, and each
             # one comes back through this method (cmd id, gate, client ack).
@@ -488,6 +562,7 @@ class SessionBrain(Brain):
         else:
             await s.emit("computer.safety.started", cmd_id=cmd_id)
         try:
+            assessment, plan = await self._name_focus(cmd, frame, assessment, plan)
             await super()._dispatch(cmd, timing, frame, assessment, plan)
         finally:
             if preview and s.sent_cmd_id != cmd_id:
@@ -504,6 +579,8 @@ class SessionBrain(Brain):
             # decides what happens next.
             return
         error = timing.extra.get("error")
+        if error and error.startswith("came_to_front") and not again and await self._once_in_front(cmd, timing, frame):
+            return
         if error and (cmd.verb in draw.ALL_DRAW_VERBS or cmd.verb in READS_ITS_FRAME):
             # A drawing the client could not show (over a password field, too
             # many on screen, drawing paused), or an inspect the client failed:
@@ -584,6 +661,9 @@ class SessionBrain(Brain):
         with self.acting():
             try:
                 for i, cmd in enumerate(commands, 1):
+                    # A click at a point is checked by the name of what is
+                    # there, as `press #N` is.
+                    self.table = self.elements.for_frame(frame.width, frame.height) if self.elements else None
                     t = self.clock.now()
                     await self._dispatch(cmd, ActionTiming(1, i, cmd.raw, frame.t, t, t, t, t), frame)
                     last = self.timings[-1].extra

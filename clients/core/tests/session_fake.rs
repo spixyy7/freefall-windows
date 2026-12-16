@@ -3,8 +3,9 @@
 
 use std::time::{Duration, Instant};
 
-use freefall_client_core::backend::AxAction;
+use freefall_client_core::backend::{AxAction, Focus};
 use freefall_client_core::fakes::{self, FakeHandles};
+use freefall_client_core::lines::same_keys;
 use freefall_client_core::media;
 use freefall_client_core::privacy::{AxNode, CaptureScope, TargetBinding};
 use freefall_client_core::protocol::*;
@@ -632,6 +633,87 @@ fn drive_session() -> (Client<MemTransport>, Brain, FakeHandles) {
     assert!(c.capture_once().unwrap());
     while !brain.idle() {}
     (c, brain, handles)
+}
+
+#[test]
+fn free_mode_lists_the_controls_of_whatever_is_in_front() {
+    let (client_end, brain_end) = mem_pair();
+    let (backends, handles) = fakes::backends(None);
+    let mut cfg = ClientConfig::new("freefall-test/0.1");
+    (cfg.mode, cfg.drive_consent, cfg.whole, cfg.free) = (Mode::Drive, true, true, true);
+    cfg.reserved = vec![same_keys(["Control", "T"].into_iter())];
+    let mut brain = Brain(brain_end);
+    brain.say("session.created", json!({"session": "s_1", "brain": "freefall/0.2"}));
+    let mut c = Client::new(cfg, client_end, backends);
+    c.start(Duration::from_secs(1)).unwrap();
+    let create = brain.expect("session.create");
+    assert!(create.get("target_app").is_none_or(Value::is_null), "no app is bound");
+    assert_eq!(create["drive_consent"], json!(true));
+    assert!(create["capabilities"].as_array().unwrap().contains(&json!(AX_FRONT)));
+
+    let table = |c: &mut Client<MemTransport>, brain: &mut Brain| {
+        assert!(c.capture_once().unwrap());
+        brain.expect("media");
+        brain.expect("media.frame.meta");
+        let mut seen = brain.expect("ax.elements");
+        seen["state"] = brain.expect("client.state");
+        seen
+    };
+    // Nothing the agent may act in is in front: an empty table, and the picture goes on.
+    assert_eq!(table(&mut c, &mut brain)["elements"], json!([]));
+    assert!(handles.ax_reads.borrow().is_empty());
+    *handles.front.borrow_mut() = Some((APP, "FixtureApp".into()));
+    *handles.tree.borrow_mut() = vec![button("Save", [10, 10, 50, 20], true)];
+    let seen = table(&mut c, &mut brain);
+    assert_eq!(seen["elements"][0]["title"], json!("Save"));
+    // Its control is pressed as ever, and a point anywhere on the screen is sent on.
+    let press = json!([{"cmd_id": "c_1", "line": "press #1", "mode": "drive", "frame_seq": 2,
+        "element": {"table": seen["table"], "n": 1}}, cmd("c_2", "click 900 700")]);
+    let results = command(&mut brain, &mut c, press);
+    assert_eq!((&results[0]["ok"], &results[1]["ok"]), (&json!(true), &json!(true)), "{results:?}");
+    assert_eq!(handles.acted.borrow()[0], ("Save".to_string(), AxAction::Press));
+    assert!(handles.posted.borrow().iter().all(|(m, _)| *m == Mode::Drive));
+    // The shortcuts of the program that runs it are not its to press, held keys included.
+    for (lines, ok) in [(&["press ctrl+t"][..], false), (&["hold control", "press t"], false), (&["press ctrl+shift+t"], true)] {
+        let cmds: Vec<Value> = lines.iter().map(|l| cmd("c_3", l)).collect();
+        let results = command(&mut brain, &mut c, json!(cmds));
+        assert_eq!(results.last().unwrap()["ok"], json!(ok), "{lines:?} {results:?}");
+        c.release_input();
+    }
+    // What has the keyboard goes with each picture, named for the app in front only.
+    let focus = |pid, role: &str, title: &str, secure| {
+        Some(Focus { pid, role: role.into(), title: title.into(), context: None, secure })
+    };
+    *handles.focus.borrow_mut() = focus(APP.pid, "button", "Send", false);
+    let state = table(&mut c, &mut brain)["state"].clone();
+    assert_eq!(state["ax_focus"], json!({"role": "button", "title": "Send", "after_cmd": "c_3"}));
+    assert_eq!((&state["frontmost_app"], &state["drive_consent"]), (&json!("FixtureApp"), &json!(true)));
+    *handles.focus.borrow_mut() = focus(APP.pid + 1, "button", "Kept", false);
+    assert!(table(&mut c, &mut brain)["state"].get("ax_focus").is_none());
+    // Nothing is typed, pasted or confirmed in a password field; moving on is fine.
+    *handles.focus.borrow_mut() = focus(APP.pid, "field", "Password", true);
+    for (line, ok) in [
+        (r#"type "hunter2""#, false),
+        ("press h", false),
+        ("press ctrl+v", false),
+        ("press return", false),
+        ("press tab", true),
+        ("press ctrl+l", true),
+        ("click 900 700", true),
+    ] {
+        let results = command(&mut brain, &mut c, json!([cmd("c_4", line)]));
+        assert_eq!(results[0]["ok"], json!(ok), "{line} {results:?}");
+        assert!(ok || results[0]["error"].as_str().unwrap().starts_with("password_field"), "{results:?}");
+    }
+    *handles.focus.borrow_mut() = None;
+    // Another app comes to the front, then none. No frame guard ends the session.
+    let other = TargetBinding { pid: 7, start_time: 9 };
+    *handles.front.borrow_mut() = Some((other, "Other".into()));
+    assert_eq!(table(&mut c, &mut brain)["elements"], json!([]), "what is not its own is never listed");
+    assert_eq!(handles.ax_reads.borrow().last(), Some(&other));
+    *handles.front.borrow_mut() = None;
+    table(&mut c, &mut brain);
+    assert!(c.capture_ended().is_none());
 }
 
 fn cmd(id: &str, line: &str) -> Value {

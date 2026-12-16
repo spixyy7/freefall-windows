@@ -276,6 +276,10 @@ def test_a_planner_changes_apps_by_its_closing_note(monkeypatch):
         notes = iter(["USE_APP: vault"])
         with pytest.raises(RuntimeError, match="^go-none$"):
             await mind.ask("now the vault")
+        # With the whole screen, a name nobody knows is not the end: it opens the app itself.
+        t.free, notes = True, iter(["USE_APP: vault", "It is open."])
+        assert await mind.ask("now the vault") == "It is open."
+        assert "No app was found by the name vault. Open it yourself" in plans[-1]
 
     asyncio.run(go())
 
@@ -399,6 +403,62 @@ def test_an_ai_that_only_plans_keeps_notes_in_its_last_words(said):
     asyncio.run(go())
 
 
+def test_the_whole_screen_is_one_session_whatever_is_in_front(monkeypatch, said):
+    setup = {"app": "", "switch": True, "whole": True, "free": True, "hands_off": ["SpaleVoice"], "never": ["KeePass"]}
+    setup["reserved"] = ["Control+T"]
+    assert not talk.Talk({**setup, "whole": False}).free, "what it cannot see it does not use"
+    assert not talk.Talk({**setup, "limits": {"pictures": False}}).free
+    text = talk.guide("Mail", limits.parse("{}"), switch=True, whole=True, free=True, reserved=["Control+K"])
+    assert "real mouse and keyboard" in text and "Mail is in front now" in text and "refused, use a menu or button instead: Control+K." in text
+    assert "in the background" not in text and "one app at a time" not in text
+
+    class Seen(Hands):
+        seq = 0
+
+        async def call(self, op, **args):
+            await super().call(op, **args)
+            self.seq += op == "observe"
+            return dict(seq=self.seq, elements=["#1"])
+
+    async def go():
+        t = talk.Talk(setup)
+        t.hands, t.client, started = Seen(), object(), []
+        argv = []
+
+        async def part(*a, **kw):
+            argv.extend(a)
+            raise RuntimeError("enough")
+
+        t.part, t.port = part, 1
+        monkeypatch.setattr(talk, "client_exe", lambda: "client.exe")
+        with pytest.raises(RuntimeError, match="enough"):
+            await t.start_client()
+        assert "--free" in argv and "--private" not in argv and "--mode" not in argv
+        assert argv[argv.index("--reserved") + 1] == "Control+T"
+        assert argv[argv.index("--hands-off") + 1] == "SpaleVoice" and argv[argv.index("--never") + 1] == "KeePass"
+
+        async def again():
+            started.append(1)
+
+        t.start_client = t.end_client = again
+        await t.move("EXCEL")
+        assert t.app == "EXCEL" and not started, "the client stays, it has the screen"
+        assert await t.follow("EXCEL") == "" and "WINWORD is in front" in await t.follow("WINWORD")
+        assert "kept from you" in await t.follow("") and not started
+
+        # An AI that only plans acts in drive mode, and is not asked for an app first.
+        mind, plans = talk.Planner(t.hands, "", t), []
+
+        async def plan(text):
+            plans.append(text)
+            return "Done."
+
+        mind.plan = plan
+        assert await mind.carry_out("open the settings") == "Done." and "whole screen" in plans[0]
+
+    asyncio.run(go())
+
+
 def test_the_volume_is_changed_without_a_window(monkeypatch, said):
     from freefall import sound
 
@@ -421,7 +481,8 @@ def test_the_volume_is_changed_without_a_window(monkeypatch, said):
         t = talk.Talk({"app": "Mail", "ai": "chatgpt"})
         mind = Plans(None, talk=t)
         assert [await mind.ask("x") for _ in range(5)] == ["It is louder. 40%", "Done. 40%", "Muted.", "I wrote it.", "40%"]
-        assert heard == [(None, 10, None), (40, 0, None), (None, 0, True), (None, -5, None)]
+        # Each time it is read first, for the AI to know.
+        assert [h for h in heard if h != (None, 0, None)] == [(None, 10, None), (40, 0, None), (None, 0, True), (None, -5, None)]
         # Claude Code asks for it through the door, also with no app open.
         t.token, t.app = "right", ""
         door = await asyncio.start_server(t.serve_tool, "127.0.0.1", 0)

@@ -359,6 +359,53 @@ pub fn require_on_target(
     Ok(())
 }
 
+/// Free mode: whose window is at a point.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Place {
+    /// The app in front, or Windows' own taskbar and desktop.
+    Front,
+    /// Another app that shows behind it.
+    Behind,
+    /// A program the user keeps from the agent, or nothing that can be told.
+    Barred,
+}
+
+/// Free mode, checked for the whole batch before anything is sent: nothing
+/// goes to a program the user keeps from the agent. A click lands only in the
+/// app in front, whose controls the brain was told: what a button behind it
+/// says, and so whether it sends or deletes something, nobody has checked
+/// (the caller brings that app to the front instead, and the brain looks
+/// again). Scrolling presses nothing, so it may go there. Letting go (key up, button up) is always allowed.
+pub fn require_allowed(
+    events: &[PlannedEvent],
+    cursor: (f64, f64),
+    place: &dyn Fn(f64, f64) -> Place,
+    keys_allowed: &dyn Fn() -> bool,
+) -> Result<(), String> {
+    let mut at = cursor;
+    for e in events {
+        match e {
+            PlannedEvent::MouseMove { x, y } => {
+                at = (*x, *y);
+                if place(*x, *y) == Place::Barred {
+                    return Err("kept_from_you: that window is kept from you by the user".into());
+                }
+            }
+            PlannedEvent::MouseDown { .. } | PlannedEvent::Scroll { .. } => match place(at.0, at.1) {
+                Place::Front => {}
+                Place::Behind if matches!(e, PlannedEvent::Scroll { .. }) => {}
+                Place::Behind => return Err("not_in_front: that window is behind the app in front".into()),
+                Place::Barred => return Err("kept_from_you: that window is kept from you by the user".into()),
+            },
+            PlannedEvent::KeyDown { .. } | PlannedEvent::Unicode { .. } if !keys_allowed() => {
+                return Err("kept_from_you: the window in front is kept from you by the user".into());
+            }
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
 /// Drive mode, pure. Plans every event's records first (an unknown key
 /// refuses the whole batch before anything is sent), then sends them in
 /// SendInput batches split at sleeps. `send` returns how many records
@@ -1127,6 +1174,36 @@ mod tests {
             .is_err()
         );
         assert_eq!(calls, 0);
+    }
+
+    #[test]
+    fn free_mode_keeps_off_what_is_barred_and_clicks_only_in_front() {
+        // The app in front up to x = 500, another one to 800, a barred one after it.
+        let place = |x: f64, _: f64| match x {
+            x if x < 500.0 => Place::Front,
+            x if x < 800.0 => Place::Behind,
+            _ => Place::Barred,
+        };
+        let check = |events: &[PlannedEvent], at: f64, keys: bool| {
+            require_allowed(events, (at, 0.0), &place, &|| keys).map_err(|e| e.split(':').next().unwrap().to_string())
+        };
+        let press = PlannedEvent::MouseDown { button: Button::Left };
+        let click = |x: f64| [PlannedEvent::MouseMove { x, y: 0.0 }, press.clone()];
+        assert_eq!(check(&click(100.0), 900.0, false), Ok(()));
+        assert_eq!(check(&click(600.0), 100.0, true), Err("not_in_front".into()));
+        assert_eq!(check(&click(900.0), 100.0, true), Err("kept_from_you".into()));
+        // The pointer may pass over another app, not press there; over a barred one it may not even pass.
+        assert_eq!(check(&[PlannedEvent::MouseMove { x: 600.0, y: 0.0 }], 0.0, true), Ok(()));
+        assert!(check(&[PlannedEvent::MouseMove { x: 900.0, y: 0.0 }], 0.0, true).is_err());
+        // With no move first, it is where the pointer already is.
+        assert!(check(std::slice::from_ref(&press), 600.0, true).is_err());
+        assert!(check(&[PlannedEvent::Scroll { dx: 0, dy: 1 }], 900.0, true).is_err());
+        assert_eq!(check(&[PlannedEvent::Scroll { dx: 0, dy: 1 }], 600.0, true), Ok(()));
+        let key = PlannedEvent::Unicode { text: "a".into() };
+        assert_eq!(check(std::slice::from_ref(&key), 900.0, true), Ok(()));
+        assert_eq!(check(&[key], 0.0, false), Err("kept_from_you".into()));
+        // Letting go is always allowed.
+        assert_eq!(check(&[PlannedEvent::MouseUp { button: Button::Left }], 900.0, false), Ok(()));
     }
 
     #[test]

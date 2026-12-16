@@ -35,6 +35,14 @@ pub struct ClientConfig {
     /// model see everything around the bound app. Input and element tables
     /// stay with that app; the backend blacks out what the user hides.
     pub whole: bool,
+    /// The user lets the agent use the whole screen as they do themselves, in
+    /// drive mode: no app is bound, and the element table is that of the app
+    /// in front. The backend refuses input to what the user keeps from it.
+    pub free: bool,
+    /// Key combinations the agent never presses (free mode), as
+    /// [`lines::same_keys`] gives them: the shortcuts of the program that
+    /// started it, which would mute it, end it or start a dictation.
+    pub reserved: Vec<Vec<String>>,
 }
 
 impl ClientConfig {
@@ -47,6 +55,8 @@ impl ClientConfig {
             confirm: ConfirmPolicy::Deny,
             platform: platform_of(client_name).map(str::to_string),
             whole: false,
+            free: false,
+            reserved: Vec::new(),
         }
     }
 }
@@ -77,6 +87,8 @@ pub struct Client<T: Transport> {
     wake: Option<Instant>,
     /// Results not sent yet.
     finished: Vec<CommandResult>,
+    /// The last command that ran, for what `client.state` says of the focus.
+    last_cmd: Option<String>,
     stopped: bool,
     /// Confirmations the user has not answered (`ConfirmPolicy::Ask`), and
     /// the ones nobody has shown them yet (id, summary).
@@ -113,6 +125,7 @@ impl<T: Transport> Client<T> {
             queue: VecDeque::new(),
             wake: None,
             finished: Vec::new(),
+            last_cmd: None,
             stopped: false,
             unanswered: Vec::new(),
             asked: Vec::new(),
@@ -194,6 +207,8 @@ impl<T: Transport> Client<T> {
         let mut capabilities = vec![CAPABILITIES[0].to_string()];
         if target_app.is_some() {
             capabilities.push(CAPABILITIES[1].to_string()); // element tables need a bound target
+        } else if self.cfg.free {
+            capabilities.extend([CAPABILITIES[1], AX_FRONT].map(str::to_string));
         }
         // The brain uses the first display until the frame metadata arrives.
         let mut displays = self.b.capture.displays();
@@ -241,6 +256,9 @@ impl<T: Transport> Client<T> {
         // Live layout first (#748): bounds, windows and input must agree
         // with the OS right now, not with startup coordinates.
         self.b.capture.refresh();
+        if self.cfg.free {
+            self.follow();
+        }
         let display = self.cfg.scope.display();
         let bounds = self.b.capture.display_bounds(display).ok_or("unknown display")?;
         let windows = self.b.capture.windows();
@@ -290,15 +308,68 @@ impl<T: Transport> Client<T> {
         while self.frames.len() > KEEP_FRAMES {
             self.frames.pop_front();
         }
-        if let Some(target) = self.binding() {
-            self.send_table(target, seq, plan.region, size)?;
+        match self.binding() {
+            Some(target) => match self.b.ax.tree(target, plan.region, size) {
+                Ok(tree) => {
+                    let (elements, truncated) = privacy::element_table(&tree, target, size);
+                    self.send_table(elements, truncated, seq, size)?;
+                }
+                // The app in front may close at any moment; the next one is followed.
+                Err(_) if self.cfg.free => self.send_table(Vec::new(), false, seq, size)?,
+                Err(e) => return Err(e),
+            },
+            None if self.cfg.free => self.send_table(Vec::new(), false, seq, size)?,
+            None => {}
+        }
+        if self.cfg.free {
+            self.send_focus()?;
         }
         Ok(true)
     }
 
-    fn send_table(&mut self, target: TargetBinding, seq: u32, region: [f64; 4], size: [u32; 2]) -> Result<(), String> {
-        let tree = self.b.ax.tree(target, region, size)?;
-        let (elements, truncated) = privacy::element_table(&tree, target, size);
+    /// Free mode: what has the keyboard, so the brain knows what Return or a
+    /// space would press. Only in the app it may act in, and never a value.
+    fn send_focus(&mut self) -> Result<(), String> {
+        let front = self.binding();
+        let focus = self.b.ax.focus().filter(|f| front.is_some_and(|b| b.pid == f.pid));
+        let [x, y] = self.b.input.pointer().unwrap_or_default();
+        let state = ClientState {
+            held: self.b.input.held(),
+            frontmost_app: privacy::frontmost_for_wire(front, &self.cfg.scope),
+            pointer: Point { x, y },
+            drive_consent: Some(self.cfg.drive_consent),
+            ax_focus: focus.map(|f| AxFocus {
+                role: f.role,
+                title: f.title,
+                context: f.context,
+                after_cmd: self.last_cmd.clone(),
+            }),
+        };
+        self.send(ev::CLIENT_STATE, &state)
+    }
+
+    /// Free mode: the app in front now is the one the element table is of,
+    /// and its display the one that is shown. The frame guard stays that of a
+    /// full screen, which no app closing can trip.
+    fn follow(&mut self) {
+        let front = self.b.capture.front();
+        let display = front
+            .as_ref()
+            .and_then(|(b, _)| privacy::private_display(*b, &self.b.capture.displays(), &self.b.capture.windows()))
+            .unwrap_or(self.cfg.scope.display());
+        self.cfg.scope = match front {
+            Some((binding, name)) => CaptureScope::Private { display, binding, name },
+            None => CaptureScope::FullScreen { display },
+        };
+    }
+
+    fn send_table(
+        &mut self,
+        elements: Vec<AxElement>,
+        truncated: bool,
+        seq: u32,
+        size: [u32; 2],
+    ) -> Result<(), String> {
         if self.last_table.as_ref() == Some(&(elements.clone(), size))
             && let Some((table, _)) = self.tables.back()
         {
@@ -433,6 +504,7 @@ impl<T: Transport> Client<T> {
                 self.wake = None;
             }
             let result = self.execute(&c);
+            self.last_cmd = Some(c.cmd_id.clone());
             self.finished.push(result);
             self.queue.pop_front();
         }
@@ -493,6 +565,20 @@ impl<T: Transport> Client<T> {
         if let Line::Open { target } = &line {
             return self.open(target);
         }
+        if let Line::Press { keys } = &line
+            && !self.cfg.reserved.is_empty()
+        {
+            let held = self.b.input.held();
+            let all = lines::same_keys(keys.iter().chain(&held).map(String::as_str));
+            if self.cfg.reserved.contains(&all) {
+                return Err("reserved_keys: that shortcut belongs to the program that runs the agent".into());
+            }
+        }
+        // Keys go wherever the focus is, so here it is looked at first. Into
+        // an element by number, a password field is refused already.
+        if self.cfg.free && lines::enters_text(&line) && self.b.ax.focus().is_some_and(|f| f.secure) {
+            return Err("password_field: a password field has the focus, and that is the user's to fill in".into());
+        }
         let seq = c.frame_seq.or(c.seq).ok_or("no_frame_mapping")?;
         let mapping = self
             .frames
@@ -505,6 +591,8 @@ impl<T: Transport> Client<T> {
             let planned: Vec<String> = events.iter().map(ToString::to_string).collect();
             return Ok(json!({ "via": "dry-run", "planned": planned }));
         }
+        // Free mode: the backend itself knows where input may go.
+        let target = target.filter(|_| !self.cfg.free);
         match self.b.input.post(&events, self.cfg.mode, target) {
             Ok(via) => Ok(json!({ "via": via })),
             Err(e) => {
@@ -574,6 +662,7 @@ impl<T: Transport> Client<T> {
     fn open(&self, name: &str) -> Result<Value, String> {
         let app = |s: &str| s.trim().to_lowercase().trim_end_matches(".exe").to_string();
         if let CaptureScope::Private { name: target, .. } = &self.cfg.scope
+            && !self.cfg.free
             && app(name) != app(target)
         {
             return Err("off_target_app".into());
@@ -711,6 +800,7 @@ impl<T: Transport> Client<T> {
             frontmost_app: privacy::frontmost_for_wire(frontmost, &self.cfg.scope),
             pointer,
             drive_consent: (self.cfg.mode == Mode::Drive).then_some(self.cfg.drive_consent),
+            ax_focus: None,
         };
         self.send(ev::CLIENT_STATE, &state)
     }

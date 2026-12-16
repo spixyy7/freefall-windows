@@ -3,29 +3,31 @@
 //! against the target's pid and start time; the pointer never moves.
 //! Drive mode: SendInput records tagged with EVENT_TAG in dwExtraInfo,
 //! refused while the user holds a modifier (keys the agent holds aside), kept
-//! on the target's window in Private mode; what the agent holds is tracked
+//! on the target's window in Private mode, and off every program the user
+//! keeps from it in free mode; what the agent holds is tracked
 //! and released (`keys::drive`, `Input::release_all`).
 
 use std::time::Duration;
 
 use freefall_client_core::backend::Input;
 use freefall_client_core::plan::{Held, PlannedEvent};
-use freefall_client_core::privacy::TargetBinding;
+use freefall_client_core::privacy::{TargetBinding, Veil};
 use freefall_client_core::protocol::Mode;
 use windows::Win32::Foundation::{HWND, LPARAM, POINT, WPARAM};
 use windows::Win32::Graphics::Gdi::ScreenToClient;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     GetAsyncKeyState, GetKeyboardLayout, HKL, INPUT, INPUT_0, INPUT_KEYBOARD, INPUT_MOUSE, KEYBD_EVENT_FLAGS,
-    KEYBDINPUT, MAPVK_VK_TO_VSC, MOUSE_EVENT_FLAGS, MOUSEINPUT, MapVirtualKeyW, SendInput, VIRTUAL_KEY, VkKeyScanExW,
+    KEYBDINPUT, MAPVK_VK_TO_VSC, MOUSE_EVENT_FLAGS, MOUSEEVENTF_MOVE, MOUSEINPUT, MapVirtualKeyW, SendInput, VIRTUAL_KEY, VkKeyScanExW,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    GUITHREADINFO, GetCursorPos, GetForegroundWindow, GetGUIThreadInfo, GetSystemMetrics, GetWindowThreadProcessId,
-    PostMessageW, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, WindowFromPoint,
+    GA_ROOT, GUITHREADINFO, GetAncestor, GetCursorPos, GetForegroundWindow, GetGUIThreadInfo, GetSystemMetrics, GetWindowThreadProcessId,
+    PostMessageW, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, SetForegroundWindow,
+    WindowFromPoint,
 };
 
 use super::{monitor, probe};
 use crate::background::{self, Msg};
-use crate::keys::{self, EXTRA_INFO, Record};
+use crate::keys::{self, EXTRA_INFO, Place, Record};
 use crate::winlist;
 
 /// Holds what the agent holds down in drive mode, so the modifier guard
@@ -33,6 +35,22 @@ use crate::winlist;
 #[derive(Default)]
 pub struct WinInput {
     held: Held,
+    /// Free mode: where input may go is said by this instead of a target.
+    free: Option<Veil>,
+}
+
+/// Free mode: what is at a point, for `keys::require_allowed`.
+fn place(veil: &Veil, x: f64, y: f64) -> Place {
+    let Some((pid, class, program)) = probe::at(x, y) else { return Place::Barred };
+    if veil.bars(program.as_deref()) {
+        return Place::Barred;
+    }
+    let front = probe::front().is_some_and(|(p, _)| p == pid);
+    if front || winlist::is_shell(program.as_deref(), &class) {
+        Place::Front
+    } else {
+        Place::Behind
+    }
 }
 
 fn err(what: &'static str) -> impl Fn(windows::core::Error) -> String {
@@ -207,14 +225,79 @@ fn layout_fn(layout: HKL) -> impl Fn(char) -> Option<i16> {
     }
 }
 
+/// Bring the window at a point to the front, as a click on it would, without
+/// the click. Windows lets only the program that had the last input do that: a
+/// move of no distance makes it this one.
+fn bring_forward(x: f64, y: f64) -> bool {
+    let point = POINT {
+        x: x.floor() as i32,
+        y: y.floor() as i32,
+    };
+    // SAFETY: plain queries and a request on a window that may be gone by now.
+    let root = unsafe { GetAncestor(WindowFromPoint(point), GA_ROOT) };
+    if root.0.is_null() {
+        return false;
+    }
+    send(&[Record::Mouse {
+        dx: 0,
+        dy: 0,
+        data: 0,
+        flags: MOUSEEVENTF_MOVE.0,
+    }]);
+    for _ in 0..10 {
+        // SAFETY: as above.
+        let front = unsafe {
+            let _ = SetForegroundWindow(root);
+            std::thread::sleep(Duration::from_millis(30));
+            GetForegroundWindow()
+        };
+        if probe::pid_of(front) == probe::pid_of(root) {
+            return true;
+        }
+    }
+    false
+}
+
 impl WinInput {
+    pub fn new(free: Option<Veil>) -> WinInput {
+        WinInput {
+            held: Held::default(),
+            free,
+        }
+    }
+
     fn drive(&mut self, events: &[PlannedEvent], target: Option<TargetBinding>) -> Result<&'static str, String> {
         // SAFETY: GetAsyncKeyState only reads key state.
         keys::modifier_guard(
             &|vk| unsafe { GetAsyncKeyState(vk as i32) } < 0,
             &keys::held_vks(&self.held),
         )?;
-        if let Some(target) = target {
+        if let Some(veil) = &self.free {
+            let mut cursor = POINT::default();
+            // SAFETY: a plain read.
+            let _ = unsafe { GetCursorPos(&mut cursor) };
+            let behind = std::cell::Cell::new(None);
+            let place = |x: f64, y: f64| {
+                let p = place(veil, x, y);
+                if p == Place::Behind {
+                    behind.set(Some((x, y)));
+                }
+                p
+            };
+            let allowed = keys::require_allowed(events, (cursor.x as f64, cursor.y as f64), &place, &|| {
+                probe::front().is_some_and(|(_, name)| !veil.bars(Some(&name)))
+            });
+            if let Err(why) = allowed {
+                // A click on a window that shows behind the one in front: the
+                // window comes first, and the click once the brain has seen it.
+                return Err(match behind.get() {
+                    Some((x, y)) if why.starts_with("not_in_front") && bring_forward(x, y) => {
+                        "came_to_front: that window was behind, and is in front now".into()
+                    }
+                    _ => why,
+                });
+            }
+        } else if let Some(target) = target {
             // Private mode: the pointer and the keys stay on the bound app,
             // as in background mode. Checked before anything is sent.
             let mut cursor = POINT::default();
@@ -252,7 +335,11 @@ impl WinInput {
             |held: &Held| keys::modifier_guard(&|vk| unsafe { GetAsyncKeyState(vk as i32) } < 0, &keys::held_vks(held));
         // SAFETY: a plain read.
         let front = || unsafe { GetForegroundWindow() }.0 as isize;
-        let on_target = |w: isize| target.is_none_or(|t| owned_by(HWND(w as *mut _), t));
+        let free = self.free.clone();
+        let on_target = |w: isize| match &free {
+            Some(veil) => !veil.bars(probe::program(probe::owner_of(HWND(w as *mut _)).0).as_deref()),
+            None => target.is_none_or(|t| owned_by(HWND(w as *mut _), t)),
+        };
         let mut watch = keys::TypingWatch::new(&user_input, &modifiers, &front, &on_target);
         keys::drive(
             events,
@@ -286,6 +373,13 @@ impl Input for WinInput {
             Mode::Drive => self.drive(events, target),
             Mode::DryRun | Mode::Guide => Err("bad_command: nothing is posted in this mode".into()),
         }
+    }
+
+    fn pointer(&self) -> Option<[f64; 2]> {
+        let mut at = POINT::default();
+        // SAFETY: a valid out pointer.
+        unsafe { GetCursorPos(&mut at) }.ok()?;
+        Some([f64::from(at.x), f64::from(at.y)])
     }
 
     fn held(&self) -> Vec<String> {

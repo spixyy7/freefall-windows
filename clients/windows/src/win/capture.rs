@@ -294,9 +294,7 @@ impl WinCapture {
             .filter(|w| w.on_screen())
             .filter(|w| {
                 let (pid, _) = winlist::owner(w);
-                let name = programs.entry(pid).or_insert_with(|| {
-                    probe::image_path(pid).map(|p| p.rsplit(['\\', '/']).next().unwrap_or(&p).to_string())
-                });
+                let name = programs.entry(pid).or_insert_with(|| probe::program(pid));
                 veil.hides(name.as_deref())
             })
             .map(|w| w.hwnd)
@@ -375,6 +373,13 @@ fn intersect(a: [f64; 4], b: [f64; 4]) -> Option<[f64; 4]> {
 }
 
 impl Capture for WinCapture {
+    fn front(&self) -> Option<(TargetBinding, String)> {
+        let (pid, name) = probe::front()?;
+        let veil = self.veil.as_ref()?;
+        let start_time = probe::start_time(pid)?;
+        (!veil.bars(Some(&name))).then(|| (TargetBinding { pid, start_time }, name))
+    }
+
     fn refresh(&mut self) {
         self.refresh_layout();
     }
@@ -415,7 +420,6 @@ impl Capture for WinCapture {
             // The whole display around the bound app. What the user hides is
             // looked up before and after the picture is taken: a window that
             // moves meanwhile is black in both places.
-            let owner = self.target.ok_or("capture: a shared screen without a bound app")?;
             let mut parts = Self::hidden_parts(&veil);
             std::thread::sleep(SETTLE);
             let (img, rect) = self.monitor_stream(display)?;
@@ -424,7 +428,9 @@ impl Capture for WinCapture {
             for part in parts {
                 img.black_out([plan.region[0], plan.region[1]], part);
             }
-            return self.encode(img, Some(owner));
+            // No app bound (free mode): the frame is the display's. In a
+            // session that has one, the guard takes such a frame as a stop.
+            return self.encode(img, self.target);
         }
         let Some(keep) = &plan.keep else {
             // Full screen: the monitor, cropped to the plan's region.

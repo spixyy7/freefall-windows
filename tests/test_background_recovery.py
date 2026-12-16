@@ -202,6 +202,9 @@ def test_recoverable_table_and_prompts():
         == (RECOVERY_HINTS["background_focus"])
     )
     assert recoverable("background_focus: x", "drive") is None  # never in Drive: fail closed
+    # Except where the client itself looked first and sent nothing (free mode).
+    assert "taskbar" in recoverable("not_in_front: that window is behind", "drive")
+    assert recoverable("kept_from_you: by the user", "drive") and recoverable("kept_from_you: x", "background") is None
     for mode in ("drive", "guide"):
         assert recoverable("no_target_app", mode) is None
     for error in ("stale_target", "open_failed", "", None, "deny"):
