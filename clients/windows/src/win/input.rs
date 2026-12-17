@@ -28,6 +28,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 
 use super::arrow::Arrow;
+use super::shape::Shape;
 use super::{monitor, probe};
 use crate::background::{self, Msg};
 use crate::keys::{self, EXTRA_INFO, Mouse, Place, Record};
@@ -45,6 +46,8 @@ pub struct WinInput {
     mouse: Mouse,
     /// Free mode: the last press of this request that was handed to a window.
     handed: Option<Vec<PlannedEvent>>,
+    /// Free mode: the look of the user's pointer.
+    shape: Option<Shape>,
 }
 
 /// Free mode: what is at a point, for `keys::require_allowed`.
@@ -324,6 +327,7 @@ fn bring_forward(x: f64, y: f64) -> bool {
 impl WinInput {
     pub fn new(free: Option<Veil>, arrow: Option<Arrow>) -> WinInput {
         WinInput {
+            shape: free.as_ref().map(|_| Shape::start()),
             held: Held::default(),
             free,
             arrow,
@@ -369,7 +373,9 @@ impl WinInput {
             self.handed = None;
             if let Some(window) = takes_messages(events).filter(|_| !again && self.held.is_empty()) {
                 self.handed = presses.then(|| events.to_vec());
+                self.shape.iter().for_each(|s| s.step(window.pid));
                 let done = background(events, window);
+                self.shape.iter().for_each(Shape::stepped);
                 self.give_back();
                 return done;
             }
@@ -459,6 +465,7 @@ impl Input for WinInput {
         if let Show::Rest { .. } = what {
             self.handed = None;
             self.give_back();
+            self.shape.iter().for_each(Shape::rest);
         }
         self.arrow.as_ref().map_or(Duration::ZERO, |a| a.show(what))
     }
