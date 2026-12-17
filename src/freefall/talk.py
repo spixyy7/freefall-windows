@@ -143,7 +143,7 @@ type "text"               type where the cursor already is; \\n is a new line
 press KEY                 {keys}
 wait MS                   up to 10000
 
-To scroll or swipe, use the mouse: the point goes in the middle of what should move, not on its edge. A feed, or videos that follow one another, is a scroll: 600 is about one step, and one video is one step. Pictures side by side, or a story, have an arrow at the side to click; where there is none, drag across them. Both points of a drag lie on the picture itself, about a third and two thirds of its width, whichever way it goes: one that begins beside it moves nothing. If a drag moved nothing, its first point was beside the picture: find the picture's left and right edge and drag once more between them, well inside. If a scroll moved nothing, try once over another spot, then press down or pagedown.
+To scroll or swipe, use the mouse: the point goes in the middle of what should move, not on its edge. A feed, or videos that follow one another, is a scroll: 600 is about one step, and one video is one step. Pictures side by side, or a story, have an arrow at the side to click; where there is none, drag across them. Both points of a drag lie on the picture itself, about a third and two thirds of its width, whichever way it goes: one that begins beside it moves nothing. With a picture from x 800 to x 1400, the next one is drag 1200 Y 1000 Y and the one before is drag 1000 Y 1200 Y. If a drag moved nothing, its first point was beside the picture: find the picture's left and right edge and drag once more between them. If a scroll moved nothing, try once over another spot, then press down or pagedown.
 
 {how}
 
