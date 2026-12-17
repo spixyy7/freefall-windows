@@ -128,7 +128,7 @@ def test_return_with_unknown_focus_still_asks(monkeypatch):
 
 def test_a_send_word_in_the_task_still_makes_the_offline_check_ask_at_the_click(monkeypatch):
     ran, asked = run(monkeypatch, [MESSAGE, SEND], CLICK_THEN_RETURN, task="Reply to Bob: on my way", decider="local")
-    assert asked == [(0, "click 20 78")] and ran == []
+    assert asked == [(0, 'click 20 78 (textarea "Message")')] and ran == []
 
 
 @pytest.mark.parametrize(
