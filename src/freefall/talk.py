@@ -438,7 +438,7 @@ class Planner:
 
     async def ask(self, text: str) -> str:
         self.words = text
-        if self.talk and (self.talk.ai == CHATGPT or self.talk.ai.startswith("openai:")):
+        if self.talk:
             quick = await self.quick(text)
             if quick is not None:
                 return quick
@@ -950,13 +950,19 @@ class Talk:
             async with self.moving:
                 pass
             where = "" if app is None or not self.switch else await self.follow(app.removesuffix(".exe"))
-            if self.notes != self.known:  # the user changed them since
-                self.known = self.notes
-                where += "(The notes in your memory are now:\n" + (listed(self.notes) or "none") + ")\n\n"
             if self.client is not None:
                 await self.hands.call("request", text=text)
             async with asyncio.timeout(self.seconds):
-                reply = await self.mind.ask(where + text if self.ai == CLAUDE else text)
+                # Claude Code uses its own tool loop. Give it the same local
+                # commands as the other planners, using only the spoken words.
+                reply = None
+                if self.ai == CLAUDE and self.free:
+                    reply = await Planner(self.hands, self.language, self).quick(text)
+                if reply is None:
+                    if self.ai == CLAUDE and self.notes != self.known:
+                        self.known = self.notes
+                        where += "(The notes in your memory are now:\n" + (listed(self.notes) or "none") + ")\n\n"
+                    reply = await self.mind.ask(where + text if self.ai == CLAUDE else text)
             done = True
             say("done", text=reply, seconds=round(time.perf_counter() - t, 1))
         except TimeoutError:

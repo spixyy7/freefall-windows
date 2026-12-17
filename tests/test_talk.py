@@ -93,7 +93,8 @@ def test_shortcuts_that_are_taken_are_named_to_every_ai():
         assert ("use a menu or button instead: Control+T." in asked[-1]) is free
 
 
-def test_gpt_simple_commands_use_the_host_and_session_before_prompt_hints(monkeypatch):
+@pytest.mark.parametrize("ai", ["chatgpt", "openai:gpt", "ollama:local", "anthropic:claude"])
+def test_simple_commands_use_the_host_and_session_before_prompt_hints(monkeypatch, ai):
     class Bridge:
         def __init__(self):
             self.calls = []
@@ -107,7 +108,7 @@ def test_gpt_simple_commands_use_the_host_and_session_before_prompt_hints(monkey
         t = talk.Talk(
             dict(
                 app="Mail",
-                ai="chatgpt",
+                ai=ai,
                 switch=True,
                 whole=True,
                 free=True,
@@ -263,6 +264,23 @@ def test_a_spoken_stop_stops_and_is_never_a_request(t, said, word):
 def test_a_new_request_replaces_the_one_still_running(t, said):
     t.mind.slow.add("long one")
     drive(t, {"do": "ask", "text": "long one"}, {"do": "ask", "text": "short"})
+    assert [e["event"] for e in said] == ["working", "working", "done"]
+
+
+def test_claude_can_interrupt_a_slow_answer_with_a_local_command(t, said):
+    opened = []
+
+    async def use(name):
+        opened.append(name)
+        return ""
+
+    t.use_app = use
+    t.switch = t.free = True
+    t.client = None
+    t.mind.slow.add("long one")
+    drive(t, {"do": "ask", "text": "long one"}, {"do": "ask", "text": "Otvori Brave!"})
+    assert t.mind.asked == ["long one"] and t.mind.interrupted == 1
+    assert opened == ["Brave"] and said[-1]["text"] == "Brave"
     assert [e["event"] for e in said] == ["working", "working", "done"]
 
 
