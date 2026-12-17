@@ -77,6 +77,22 @@ def test_every_ai_is_said_to_work_once_a_step_came_back(monkeypatch):
     assert "doing" not in said, "it says so itself"
 
 
+def test_shortcuts_that_are_taken_are_named_to_every_ai():
+    """Ctrl+T started the agent, so a new tab asked for with it was refused each time."""
+    asked = []
+
+    class Hands:
+        async def call(self, op, **args):
+            asked.append(args.get("text"))
+            return dict(elements=["#1"], state="done", notes=["ok"])
+
+    setup = dict(app="Brave", ai="chatgpt", whole=True, free=True, reserved=["Control+T"])
+    for free in (True, False):
+        t = talk.Talk({**setup, "free": free})
+        asyncio.run(talk.Planner(Hands(), "", t).plan("open a new tab"))
+        assert ("use a menu or button instead: Control+T." in asked[-1]) is free
+
+
 def test_a_question_reads_like_a_sentence():
     assert talk.readable('press #12 (button "Send")') == 'press button "Send"'
     assert talk.readable('type #1 "Pip" (field "Name")') == 'type "Pip" in field "Name"'

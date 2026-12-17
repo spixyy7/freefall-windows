@@ -241,7 +241,7 @@ def guide(
     memory = ""
     if notes is not None:
         memory = MEMORY.format(notes="The notes:\n" + listed(notes) if notes else "There are none yet.")
-    theirs = f" These shortcuts are taken and refused, use a menu or button instead: {', '.join(reserved)}." if reserved else ""
+    theirs = " " + TAKEN.format(", ".join(reserved)) if reserved else ""
     who = "You can use one app at a time on this Windows PC, through the Freefall tools."
     if free:
         who = "You use this Windows PC for the user, who is sitting at it: the whole screen, with the real mouse and "
@@ -391,6 +391,9 @@ class Claude:
             self.p._transport.close()
 
 
+TAKEN = "These shortcuts are taken and refused, use a menu or button instead: {}."
+
+
 class Planner:
     """Any other AI: the brain plans with it, and is asked how it went."""
 
@@ -494,6 +497,9 @@ class Planner:
             if (await self.hands.call("observe")).get("elements"):
                 break
             await asyncio.sleep(0.2)
+        if self.talk is not None and self.talk.free and self.talk.reserved:
+            # ctrl+t can be the user's own key for this, and a new tab was then never opened.
+            text += f"\n\n({TAKEN.format(', '.join(self.talk.reserved))})"
         if self.language:
             text += f"\n\n(Write your closing note in {self.language}.)"
         mode = "drive" if self.talk is not None and self.talk.free else "background"
