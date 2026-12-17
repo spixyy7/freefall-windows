@@ -406,6 +406,71 @@ pub fn require_allowed(
     Ok(())
 }
 
+/// What one step of a mouse wheel moves a page by, in picture pixels.
+const NOTCH_PX: i64 = 100;
+/// A longer scroll than this goes only so far; the brain looks and goes on.
+const MOST_NOTCHES: i64 = 80;
+
+/// Scrolls and drags the way a hand does them.
+///
+/// The brain says how many pixels a page should move, down and to the right
+/// (`scroll X Y DX DY`). Windows counts wheel steps, up and to the left here, and
+/// one step at a time is what programs expect: one that only looks at the
+/// direction moves once for each. A drag that jumps from one point to the other
+/// is a click to most programs, so the pointer travels, and rests at both ends.
+pub fn by_hand(events: &[PlannedEvent]) -> Vec<PlannedEvent> {
+    let mut out = Vec::with_capacity(events.len());
+    let mut at = None;
+    let mut down = false;
+    for e in events {
+        match e {
+            PlannedEvent::Scroll { dx, dy } => {
+                let steps = |px: i64| {
+                    let n =
+                        (px.saturating_add(px.signum() * NOTCH_PX / 2) / NOTCH_PX).clamp(-MOST_NOTCHES, MOST_NOTCHES);
+                    if n == 0 { px.signum() } else { n }
+                };
+                let (right, below) = (steps(*dx), steps(*dy));
+                for i in 0..right.abs().max(below.abs()) {
+                    if i > 0 {
+                        out.push(PlannedEvent::Sleep { ms: 12 });
+                    }
+                    out.push(PlannedEvent::Scroll {
+                        dx: if i < right.abs() { -right.signum() } else { 0 },
+                        dy: if i < below.abs() { -below.signum() } else { 0 },
+                    });
+                }
+                continue;
+            }
+            PlannedEvent::MouseMove { x, y } => {
+                if let (true, Some((x0, y0))) = (down, at) {
+                    let (dx, dy): (f64, f64) = (x - x0, y - y0);
+                    let steps = (dx.hypot(dy) / 25.0).ceil().clamp(8.0, 32.0);
+                    out.push(PlannedEvent::Sleep { ms: 60 });
+                    for i in 1..steps as u32 {
+                        let part = i as f64 / steps;
+                        out.push(PlannedEvent::MouseMove {
+                            x: x0 + dx * part,
+                            y: y0 + dy * part,
+                        });
+                        out.push(PlannedEvent::Sleep { ms: 10 });
+                    }
+                    out.push(e.clone());
+                    out.push(PlannedEvent::Sleep { ms: 60 });
+                    at = Some((*x, *y));
+                    continue;
+                }
+                at = Some((*x, *y));
+            }
+            PlannedEvent::MouseDown { .. } => down = true,
+            PlannedEvent::MouseUp { .. } => down = false,
+            _ => {}
+        }
+        out.push(e.clone());
+    }
+    out
+}
+
 /// Drive mode, pure. Plans every event's records first (an unknown key
 /// refuses the whole batch before anything is sent), then sends them in
 /// SendInput batches split at sleeps. `send` returns how many records
@@ -744,6 +809,50 @@ mod tests {
             ]
         );
         assert!(records(&ev(PlannedEvent::Scroll { dx: 0, dy: 300 }), screen).is_err());
+        // What the brain writes, in pixels down the page, as single steps of the wheel.
+        let wheel = |dx, dy| {
+            by_hand(&ev(PlannedEvent::Scroll { dx, dy }))
+                .iter()
+                .filter(|e| !matches!(e, PlannedEvent::Sleep { .. }))
+                .flat_map(|e| records(std::slice::from_ref(e), screen).unwrap())
+                .map(|r| match r {
+                    Record::Mouse { data, flags, .. } => (flags == MOUSEEVENTF_WHEEL, data),
+                    _ => panic!(),
+                })
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(wheel(0, 300), [(true, -120); 3], "down");
+        assert_eq!(wheel(0, -100), [(true, 120)], "up");
+        assert_eq!(wheel(0, 20), [(true, -120)], "never nothing at all");
+        assert_eq!(wheel(150, 0), [(false, 120); 2], "to the right");
+        assert_eq!(wheel(0, i64::MIN).len(), 80);
+        assert_eq!(wheel(i64::MAX, 0).len(), 80);
+        // A drag travels: pressed at the first point, let go at the second.
+        let there = |x: f64| PlannedEvent::MouseMove { x, y: 5.0 };
+        let (press, let_go) = (
+            PlannedEvent::MouseDown { button: Button::Left },
+            PlannedEvent::MouseUp { button: Button::Left },
+        );
+        let drag = by_hand(&[there(0.0), press.clone(), there(500.0), let_go.clone()]);
+        assert_eq!(drag[..2], [there(0.0), press.clone()]);
+        assert_eq!(drag.last(), Some(&let_go));
+        let way: Vec<f64> = drag
+            .iter()
+            .filter_map(|e| {
+                if let PlannedEvent::MouseMove { x, .. } = e {
+                    Some(*x)
+                } else {
+                    None
+                }
+            })
+            .collect();
+        assert_eq!((way.len(), way.last()), (21, Some(&500.0)));
+        assert!(
+            way.windows(2).all(|w| w[1] - w[0] > 24.0 && w[1] - w[0] < 26.0),
+            "{way:?}"
+        );
+        let click = [there(9.0), press, let_go];
+        assert_eq!(by_hand(&click), click, "a click does not wait for anything");
         for (dx, dy) in [(i64::MAX, 0), (0, i64::MIN), (i64::MIN, i64::MIN), (i64::MAX / 100, 1)] {
             assert!(
                 records(&ev(PlannedEvent::Scroll { dx, dy }), screen).is_err(),
@@ -1193,7 +1302,10 @@ mod tests {
         assert_eq!(check(&click(600.0), 100.0, true), Err("not_in_front".into()));
         assert_eq!(check(&click(900.0), 100.0, true), Err("kept_from_you".into()));
         // The pointer may pass over another app, not press there; over a barred one it may not even pass.
-        assert_eq!(check(&[PlannedEvent::MouseMove { x: 600.0, y: 0.0 }], 0.0, true), Ok(()));
+        assert_eq!(
+            check(&[PlannedEvent::MouseMove { x: 600.0, y: 0.0 }], 0.0, true),
+            Ok(())
+        );
         assert!(check(&[PlannedEvent::MouseMove { x: 900.0, y: 0.0 }], 0.0, true).is_err());
         // With no move first, it is where the pointer already is.
         assert!(check(std::slice::from_ref(&press), 600.0, true).is_err());
@@ -1203,7 +1315,10 @@ mod tests {
         assert_eq!(check(std::slice::from_ref(&key), 900.0, true), Ok(()));
         assert_eq!(check(&[key], 0.0, false), Err("kept_from_you".into()));
         // Letting go is always allowed.
-        assert_eq!(check(&[PlannedEvent::MouseUp { button: Button::Left }], 900.0, false), Ok(()));
+        assert_eq!(
+            check(&[PlannedEvent::MouseUp { button: Button::Left }], 900.0, false),
+            Ok(())
+        );
     }
 
     #[test]

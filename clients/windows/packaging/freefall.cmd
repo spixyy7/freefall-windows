@@ -4,10 +4,15 @@ rem unless one already answers, then ask for tasks and run each one with the
 rem Windows client in its default mode, dry-run: nothing is clicked or typed.
 rem No program of its own: cmd.exe runs this, and the brain runs through
 rem freefall-brain.cmd (python.exe -I -B).
+rem With arguments it is the command line instead: freefall.cmd talk --check claude
 setlocal EnableExtensions DisableDelayedExpansion
 title Freefall
 set "HERE=%~dp0"
 set "CLIENT=%HERE%bin\freefall-windows.exe"
+if not "%~1"=="" (
+  "%HERE%brain\python\python.exe" -I -B -m freefall.cli %*
+  exit /b
+)
 
 echo Windows preview: Freefall plans each task and shows what it would do.
 echo It does not click or type yet.

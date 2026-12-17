@@ -4,13 +4,15 @@ FREEFALL_LIMITS holds one JSON object. Every key is optional; a missing key
 leaves that part as it was:
 
     {"press": true, "type": true, "keys": true, "scroll": true,
-     "send": "never" | "ask", "delete": "never" | "ask", "pay": "never" | "ask",
+     "send": "never" | "ask" | "always", "delete": ..., "pay": ..., "other": ...,
      "pictures": true}
 
 The gate reads it for every command line, whichever model wrote it, so a model
-cannot talk its way past it. A limit only ever takes something away: "ask" is
-what the gate already does, and a switch that is on still goes through every
-other rule. With any limits set, sign-in details are never typed or submitted,
+cannot talk its way past it. "ask" is what the gate already does, and a switch
+that is on still goes through every other rule. "always" is the user's own yes
+given beforehand: the gate does not ask about that kind of step any more. A step
+that is of two kinds is asked about unless both are "always". "other" is
+everything the gate asks about that is none of the three. With any limits set, sign-in details are never typed or submitted,
 not even after a yes. A value that cannot be read stops the brain from
 starting: guessing here would mean guessing in the agent's favour.
 """
@@ -28,7 +30,7 @@ from ..decide.local import readings
 
 ENV = "FREEFALL_LIMITS"
 SWITCHES = ("press", "type", "keys", "scroll", "pictures")
-KINDS = ("send", "delete", "pay")
+KINDS = ("send", "delete", "pay", "other")
 
 # The gate says "ask"; these say what it is asking about. English, Serbian
 # (Latin and Cyrillic) and Chinese. A risk in another language matches none of
@@ -76,6 +78,7 @@ class Limits:
     send: str = "ask"
     delete: str = "ask"
     pay: str = "ask"
+    other: str = "ask"
 
     def refuses(self, cmd: Command) -> str | None:
         """Why this line may not run at all, or None."""
@@ -91,10 +94,15 @@ class Limits:
         said = kinds(texts)
         if "secret" in said:
             return _NOT_ALLOWED + "sign-in details are left to the user"
-        for kind in KINDS:
-            if kind in said and getattr(self, kind) == "never":
+        for kind in asked_about(said):
+            if getattr(self, kind) == "never":
                 return _NOT_ALLOWED + _SAYS[kind]
         return None
+
+    def allows_kind(self, texts: Iterable[str]) -> bool:
+        """Did the user say yes beforehand to everything these words are about?"""
+        said = kinds(texts)
+        return "secret" not in said and all(getattr(self, k) == "always" for k in asked_about(said))
 
 
 _SAYS = {
@@ -106,6 +114,7 @@ _SAYS = {
     "send": "nothing is sent, posted or submitted",
     "delete": "nothing is deleted",
     "pay": "nothing is bought or paid",
+    "other": "nothing else that is risky or hard to take back",
 }
 
 
@@ -146,6 +155,11 @@ def kinds(texts: Iterable[str]) -> set[str]:
     return found
 
 
+def asked_about(found: set[str]) -> list[str]:
+    """The settings a question with these kinds falls under, never none."""
+    return [k for k in KINDS if k in found] or ["other"]
+
+
 def parse(raw: str) -> Limits:
     try:
         data = json.loads(raw)
@@ -157,8 +171,8 @@ def parse(raw: str) -> Limits:
     for key, value in data.items():
         if key in SWITCHES and not isinstance(value, bool):
             raise ValueError(f"{ENV}: {key} is true or false")
-        if key in KINDS and value not in ("never", "ask"):
-            raise ValueError(f'{ENV}: {key} is "never" or "ask"')
+        if key in KINDS and value not in ("never", "ask", "always"):
+            raise ValueError(f'{ENV}: {key} is "never", "ask" or "always"')
     return Limits(**data)
 
 

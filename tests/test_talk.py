@@ -1,10 +1,12 @@
 """`freefall talk`: what a dictation app hands over and gets back."""
 
 import asyncio
+import contextlib
 import json
 import os
 import socket
 import time
+from types import SimpleNamespace
 
 import pytest
 
@@ -17,6 +19,35 @@ def said(monkeypatch):
     out = []
     monkeypatch.setattr(talk, "say", lambda event, **data: out.append({"event": event, **data}))
     return out
+
+
+def test_always_answers_the_next_question_about_the_same(said):
+    t = talk.Talk({"app": "X", "ai": "claude"})
+    wrote = []
+
+    class Client:
+        stdin = SimpleNamespace(write=wrote.append, drain=lambda: asyncio.sleep(0))
+
+        def __init__(self, *lines):
+            self.lines = [f"{x}\n".encode() for x in lines]
+            self.stdout = self
+
+        async def readline(self):
+            return self.lines.pop(0) if self.lines else b""
+
+    async def go():
+        for lines in (["ask a_send press button"], ["ask b_send press button", "ask c_pay press button", "ask d_send_pay press"]):
+            t.client = Client(*lines)
+            with contextlib.suppress(Exception):
+                await t.listen_to(t.client)
+            if len(wrote) == 0:
+                await t.answer("a_send", True, always=True)
+
+    asyncio.run(go())
+    assert wrote == [b"yes a_send\n", b"yes b_send\n"]
+    assert [(d["id"], d["about"]) for d in said if d["event"] == "question"] == [
+        ("a_send", ["send"]), ("c_pay", ["pay"]), ("d_send_pay", ["send", "pay"])
+    ]  # fmt: skip
 
 
 def test_a_question_reads_like_a_sentence():

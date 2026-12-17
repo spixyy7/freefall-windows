@@ -1,3 +1,61 @@
+# Freefall for Windows
+
+A Windows-first fork of [Freefall](https://github.com/walidboulanouar/freefall), the open-source voice and screen agent by [Walid Boulanouar](https://github.com/walidboulanouar) and its contributors. The original is made for macOS first; this one carries what we needed to use it every day on Windows. It is not affiliated with the original project. The original README follows [below](#the-original-readme).
+
+It is the program behind **AI control** in [SpaleVoice](https://github.com/spixyy7/spalevoice), which brings it along: install SpaleVoice and there is nothing to set up here.
+
+## What this fork adds
+
+- **`freefall talk`**: another program passes on what the user said, and Freefall does it. JSON lines in, JSON lines out. The interface is described at the top of [`src/freefall/talk.py`](src/freefall/talk.py).
+- **Your own plan or a key**: Claude through the Claude Code you are signed in to, ChatGPT through the Codex CLI you are signed in to, or an API key for Anthropic, OpenAI, Google, OpenRouter, Vercel or your own server. Freefall never sees a sign-in.
+- **The whole screen, if you allow it**: with `"free": true` it works with the real mouse and keyboard wherever you let it. Without it, it stays in one app, in the background.
+- **Limits that the AI cannot talk its way around**: pictures, pressing, typing, keys and scrolling on or off; sending, deleting, paying and other risky steps on `always`, `ask` or `never`. Password fields and sign-ins are refused in every case. They are checked by Freefall, not by the AI.
+- **Scrolling and swiping that work on Windows**: a scroll is turned into wheel steps, a drag into a movement that pages follow.
+- **`freefall-claude`**: opens Claude Code with exactly one app of yours to look at and use. See [`scripts/freefall-claude.ps1`](scripts/freefall-claude.ps1).
+
+Esc twice stops it, always.
+
+## Install
+
+Windows 10 or 11, 64-bit. Download `freefall-…-x64.zip` from the [releases](https://github.com/spixyy7/freefall-windows/releases), unpack it anywhere, and open a terminal in that folder. Python is in it. The program is not signed, so Windows may ask before the first start.
+
+```powershell
+.\freefall.cmd talk --check claude    # is Claude Code here and signed in? "chatgpt" for Codex
+.\freefall.cmd --help
+```
+
+`freefall talk` is made for another program to start, as SpaleVoice does. `freefall.cmd` without arguments asks for a task and shows what Freefall would do, without doing it.
+
+Check the download against the SHA-256 in the release notes:
+
+```powershell
+Get-FileHash .\freefall-0.2.0-windows.1-x64.zip
+```
+
+From source, with Rust and Python 3.11 or newer:
+
+```powershell
+git clone https://github.com/spixyy7/freefall-windows; cd freefall-windows
+cargo build --release --manifest-path clients/Cargo.toml -p freefall-windows
+python -m venv .venv
+.venv\Scripts\pip install -e .
+.venv\Scripts\freefall talk --check claude
+```
+
+The packed folder is made by `clients/windows/packaging/build-msi.ps1 -StageOnly`.
+
+## What leaves your computer
+
+What you said, and what is in the app (or on the screen, if you allowed that), goes to the AI you chose and nowhere else. There is no telemetry.
+
+## Licence
+
+MIT, like the original. © 2026 Freefall contributors.
+
+---
+
+# The original README
+
 <h1 align="center">
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="assets/freefall-logo-dark.png">

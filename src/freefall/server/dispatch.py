@@ -18,6 +18,7 @@ from ..commands import COORD_VERBS, ELEMENT_REF_VERBS, GUIDE_VERBS, MUTATING, Co
 from ..commands import command_element, element_describe, element_dialog, element_names
 from ..elements import _clean_text
 from ..act.keys import normalize_key
+from ..safety import limits as limits_
 from ..safety.gate import MODIFIER_KEYS, SafetyGate, Verdict, _unside, leaves_field_at, presses_focus
 from ..tasks.routines import Recording
 
@@ -160,7 +161,10 @@ class WireGate(SafetyGate):
 
     async def ask(self, cmd, verdict):
         s = self.s
-        key = uuid.uuid4().hex
+        # The id also says what the question is about, for a caller who lets
+        # the user answer "always" (talk.py). To a client it is only an id.
+        about = limits_.asked_about(limits_.kinds(self.about(cmd, verdict))) if getattr(s, "limits", None) else []
+        key = "_".join([uuid.uuid4().hex, *about])
         await s.label("Waiting for you")
         # A floor on the target names what the line lands on: `press space
         # (button "Delete selected")`, `press #2 (button "OK" in dialog ...)`.
@@ -184,28 +188,38 @@ class WireGate(SafetyGate):
         await s.label("Working")
         return approved is True
 
+    def about(self, cmd, v) -> list[str]:
+        """The words that say what kind of step the gate wants to ask about."""
+        el = command_element(cmd)
+        about = [v.reason, *(element_names(el) if el else []), element_dialog(el) if el else ""]
+        for hit in self.lands.get(id(cmd), []):
+            about += [*element_names(hit), element_dialog(hit)]
+        if el is None:
+            # A key, a point or plain typing names no target. What the
+            # user asked for says what it is most likely about.
+            about.append(getattr(self.s, "request_text", ""))
+        return about
+
     def limited(self, cmd, v):
-        """The verdict after the user's limits (safety/limits.py): they only
-        ever turn an allow or an ask into a refusal."""
+        """The verdict after the user's limits (safety/limits.py): a refusal, or
+        an allow where the user said yes to that kind of step beforehand."""
         s = self.s
         limits = getattr(s, "limits", None)
         if limits is None or v.action == "deny":
             return v
         why = limits.refuses(cmd)
         if why is None and v.action == "confirm":
-            el = command_element(cmd)
-            about = [v.reason, *(element_names(el) if el else []), element_dialog(el) if el else ""]
-            for hit in self.lands.get(id(cmd), []):
-                about += [*element_names(hit), element_dialog(hit)]
-            if el is None:
-                # A key, a point or plain typing names no target. What the
-                # user asked for says what it is most likely about.
-                about.append(getattr(s, "request_text", ""))
+            about = self.about(cmd, v)
             why = limits.refuses_kind(about)
+            if why is None and limits.allows_kind(about):
+                return Verdict("allow", v.reason, v.risk, v.decision_ms, v.backend)
         return Verdict("deny", why, v.risk, v.decision_ms, v.backend) if why else v
 
+    def ordered_verdict(self, cmd, v):
+        return self.limited(cmd, super().ordered_verdict(cmd, v))
+
     async def finalize(self, cmd, v):
-        v = self.limited(cmd, self.ordered_verdict(cmd, v))
+        v = self.ordered_verdict(cmd, v)
         s = self.s
         if v.action == "deny":
             s.refused = v.reason

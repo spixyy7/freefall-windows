@@ -34,7 +34,10 @@ param(
   # A full Python of the same major.minor that runs pip (CI: actions/setup-python).
   [string] $HostPython = "python",
   [string] $Version = "0.2.0",
-  [string] $WixVersion = "5.0.2"
+  [string] $WixVersion = "5.0.2",
+  # Stop before the MSI: out\stage is the whole program, for an app that ships
+  # it inside its own installer and runs `brain\python\python.exe -I -m freefall.cli talk`.
+  [switch] $StageOnly
 )
 
 $ErrorActionPreference = "Stop"
@@ -101,6 +104,7 @@ $PsfThumbprints = @(
 $MsSigners = @{
   "2650247AC56048BC7928663C02733D25898A1D6E" = "Microsoft Windows Software Compatibility Publisher"  # embedded
   "AD714D3C4B2B794A95441375C954130E9109EF4C" = "Microsoft Windows"  # Windows system catalog
+  "667BBA1E1F478221AA65DE4F75187A751B03A453" = "Microsoft Windows"  # the same, Windows 11 build 26300
 }
 $MsFiles = @("vcruntime140.dll", "vcruntime140_1.dll")
 $PeFilter = { $_.Extension -in @(".exe", ".dll", ".pyd") }
@@ -197,7 +201,8 @@ Get-ChildItem -LiteralPath $SitePackages -Recurse -Filter "direct_url.json" | Re
 $Pruned = @()
 foreach ($Pattern in @("setuptools", "setuptools-*.dist-info", "_distutils_hack", "distutils-precedence.pth",
     "adodbapi", "isapi", "pythonwin", "win32com", "win32comext", "pythoncom.py",
-    "win32\Demos", "win32\test", "win32\scripts", "win32\include", "win32\libs")) {
+    "win32\Demos", "win32\test", "win32\scripts", "win32\include", "win32\libs", "PyWin32.chm",
+    "PIL\_avif*.pyd", "PIL\_imagingtk*.pyd")) {  # Pillow's AVIF codec and Tk bridge: no capture is either
   foreach ($Item in @(Get-Item -Path (Join-Path $SitePackages $Pattern) -ErrorAction SilentlyContinue)) {
     Remove-Item -LiteralPath $Item.FullName -Recurse -Force
     $Pruned += $Item.Name
@@ -275,6 +280,11 @@ $Unsigned = @(Get-ChildItem -LiteralPath $Stage -Recurse -File | Where-Object $P
   Where-Object { (Get-AuthenticodeSignature -LiteralPath $_.FullName).Status -ne "Valid" })
 Write-Host "not signed ($($Unsigned.Count)):"
 $Unsigned | ForEach-Object { Write-Host "  $($_.FullName.Substring($Stage.Length + 1))" }
+
+if ($StageOnly) {
+  Write-Host "the program is in $Stage"
+  return
+}
 
 Write-Host "4/4 MSI (WiX $WixVersion)"
 # Keep each pin in its own directory so changing -WixVersion or building

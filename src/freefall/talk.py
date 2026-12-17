@@ -36,6 +36,10 @@ Then, whenever the user says so:
     {"do": "stop"}
     {"do": "answer", "id": "k1", "yes": true}
 
+A question says what it is `about`: send, delete, pay or other, the names in
+`limits`. A yes with "always": true answers every later one about the same in this
+session. For the next session set those limits to "always".
+
 With "switch", `{"event": "app", "id": "a1", "name": "Excel"}` asks the program
 that started this to bring Excel to the front or open it. That program decides
 whether the AI may, and answers with the executable to use:
@@ -63,7 +67,7 @@ all there are then, and can send them whenever they change:
 
 `why` is no (the user said no), none (no such note) or full.
 
-On stdout: ready; working; doing (lines); question (id, what); done (text);
+On stdout: ready; working; doing (lines); question (id, what, about); done (text);
 failed (why); trouble (why: a step the app did not take); stopped; closed (why: "esc", "app", "ai" or "error").
 
 The words the user said and what is on their screen go to the AI they chose
@@ -132,10 +136,13 @@ Lines:
 press #N                  press a button, tick box, menu item or tab
 type #N "text"            put text into a field
 click X Y [right] [xN]    click a point
-scroll X Y 0 DY           DY > 0 scrolls down
+scroll X Y DX DY          the page under the point moves by that many picture pixels: DY > 0 down, DY < 0 up
+drag X1 Y1 X2 Y2          press at the first point, let go at the second: a swipe, a slider, moving something
 type "text"               type where the cursor already is; \\n is a new line
 press KEY                 {keys}
 wait MS                   up to 10000
+
+To scroll or swipe, use the mouse: the point goes in the middle of what should move, not on its edge. A feed, or videos that follow one another, is a scroll: 600 is about one step, and one video is one step. Pictures side by side, or a story, have an arrow at the side to click; where there is none, drag across them. If nothing moved, try once over another spot, then press down or pagedown.
 
 {how}
 
@@ -164,6 +171,14 @@ When the user asks you to remember something, call freefall_remember(note) with 
 """
 
 
+ALWAYS_SAYS = {
+    "send": "sending, posting and submitting",
+    "delete": "deleting",
+    "pay": "buying and paying",
+    "other": "other steps that are risky or hard to take back",
+}
+
+
 def listed(notes: list[str]) -> str:
     return "\n".join(f"- {n}" for n in notes)
 
@@ -183,6 +198,9 @@ def guide(
     rules = ""
     if off or never:
         rules += "The user set these limits, and Freefall holds you to them: " + "; ".join(off + never) + ". "
+    always = [ALWAYS_SAYS[k] for k in limits_.KINDS if getattr(lim, k) == "always"]
+    if always:
+        rules += f"The user lets you do this without being asked: {'; '.join(always)}. Do it only when their own request needs it. "
     if any(getattr(lim, k) == "ask" for k in limits_.KINDS):
         rules += "For other risky steps Freefall asks the user in a window and waits: send the line and let it. "
     rules += "Passwords and sign-in are always left to the user. "
@@ -271,8 +289,10 @@ def readable(summary: str) -> str:
 
 def client_exe() -> Path | None:
     named = os.environ.get("FREEFALL_CLIENT")
-    built = Path(__file__).resolve().parents[2] / "clients/target/release/freefall-windows.exe"
-    found = [Path(named)] if named else [built, Path(shutil.which("freefall-windows.exe") or "")]
+    name = "freefall-windows.exe"
+    packed = Path(sys.executable).resolve().parents[2] / "bin" / name  # packaging/build-msi.ps1
+    built = Path(__file__).resolve().parents[2] / "clients/target/release" / name
+    found = [Path(named)] if named else [packed, built, Path(shutil.which(name) or "")]
     return next((p for p in found if p.is_file()), None)
 
 
@@ -526,6 +546,8 @@ class Talk:
         self.client: asyncio.subprocess.Process | None = None
         self.over = asyncio.Event()  # the session has ended; `why` says how
         self.asked: dict[str, asyncio.Future] = {}  # apps asked for and not answered yet
+        self.about: dict[str, list[str]] = {}  # what the open questions are about (limits.KINDS)
+        self.always: set[str] = set()  # and what the user said "always" to meanwhile
         self.serial = 0
         self.request = ""
         self.open_apps: list[str] = []
@@ -784,7 +806,12 @@ class Talk:
             text = line.decode("utf-8", "replace").strip()
             if text.startswith("ask "):
                 _, key, summary = text.split(" ", 2)
-                say("question", id=key, what=readable(summary), seconds=QUESTION_S)
+                about = [k for k in key.split("_")[1:] if k in limits_.KINDS]  # WireGate.ask
+                if about and self.always.issuperset(about):
+                    await self.answer(key, True)
+                    continue
+                self.about[key] = about
+                say("question", id=key, what=readable(summary), about=about, seconds=QUESTION_S)
             elif re.match(r"c_\d+ ok=false (?!.*came_to_front)", text):  # that one is tried again at once
                 say("trouble", why=text.split("ok=false", 1)[1].strip()[:200])
             elif text.startswith("stopped: Esc"):
@@ -801,9 +828,13 @@ class Talk:
         self.why = why
         self.over.set()
 
-    async def answer(self, key: str, yes: bool) -> None:
+    async def answer(self, key: str, yes: bool, always: bool = False) -> None:
+        about = self.about.pop(key, [])
         if not re.fullmatch(r"\w{1,64}", key) or self.client is None:
             return
+        if yes and always:
+            # For the rest of this session; the next one is started with it.
+            self.always.update(about)
         self.client.stdin.write(f"{'yes' if yes else 'no'} {key}\n".encode())
         await self.client.stdin.drain()
 
@@ -878,7 +909,7 @@ class Talk:
             except (ValueError, KeyError, TypeError):
                 continue
             if do == "answer":
-                await self.answer(str(order.get("id")), order.get("yes") is True)
+                await self.answer(str(order.get("id")), order.get("yes") is True, order.get("always") is True)
             elif do == "notes" and self.notes is not None:
                 with suppress(ValueError):
                     self.notes = notes_of(order.get("notes"))
