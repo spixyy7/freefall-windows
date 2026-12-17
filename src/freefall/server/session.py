@@ -278,6 +278,7 @@ class Session:
         # It only transcribes: nothing is planned or run before the release.
         self.early = None
         self.warming = None  # the chosen provider getting ready (warm_provider)
+        self._warm_planner = None
         self.display = 0
         self.live = None
         # Set from session.create: the app the client aims input at, if any.
@@ -481,10 +482,15 @@ class Session:
         process starts; nothing about the screen is sent. Any failure is left
         for the first request to report, as before."""
         try:
-            await get_provider(self.cfg.provider, self.cfg).warm()
+            # Keep the provider too: constructing a new one for each task
+            # repeats executable discovery and two synchronous CLI probes.
+            planner = get_provider(self.cfg.provider, self.cfg)
+            self._warm_planner = (self.cfg.provider, planner)
+            await planner.warm()
         except asyncio.CancelledError:
             raise
         except Exception as exc:
+            self._warm_planner = None
             log(f"provider warm-up skipped: {type(exc).__name__}")
 
     def media(self, msg):
@@ -911,7 +917,11 @@ class Session:
                 decision = get_decider(decider or cfg.decider, cfg)
             except Exception:
                 decision = None  # no key yet: the gate's offline checker answers
-        planner = model or get_provider(provider or cfg.provider, cfg)
+        spec = provider or cfg.provider
+        if model is None and self._warm_planner and self._warm_planner[0] == spec:
+            planner = self._warm_planner[1]
+        else:
+            planner = model or get_provider(spec, cfg)
         blind = self.limits is not None and not self.limits.pictures
         if blind:
             planner = limits.NoPictures(planner)

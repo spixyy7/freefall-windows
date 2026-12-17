@@ -498,6 +498,40 @@ def note(method, **params):
     return {"method": method, "params": {"threadId": "T", "turnId": "U", **params}}
 
 
+@pytest.mark.parametrize("speed,tier", [("", None), ("fast", "priority"), ("standard", "default")])
+def test_session_reuses_prepared_codex_and_keeps_turns_separate(monkeypatch, speed, tier):
+    from freefall.server import session
+
+    cfg = Config(provider="chatgpt:gpt-6.1-terra", decider="local", codex_speed=speed)
+    launches = []
+
+    async def turn(t):
+        await t.from_codex.put(note("turn/completed", turn={"id": "U", "status": "completed"}))
+
+    async def consume(p):
+        p.model, p.speed, p.codex_bin, p._argv = "gpt-6.1-terra", cfg.codex_speed, "stub", None
+        monkeypatch.setattr(chatgpt, "launch_argv", lambda exe: launches.append(exe) or [exe, "app-server"])
+        built = []
+        monkeypatch.setattr(session, "get_provider", lambda spec, cfg: built.append(spec) or p)
+        s = session.Session(cfg)
+        await s.warm_provider()
+        for _ in range(2):
+            brain = s.brain(planning=True)
+            assert brain.provider is p
+            assert not [line async for line in brain.provider.stream(MSGS, images=[FRAME])]
+        assert built == [cfg.provider] and launches == ["stub"]
+        s.brain(provider="fake:demo")
+        assert built[-1] == "fake:demo"
+
+    _, t = run_memory(turn, consume)
+    starts = [m["params"] for m in t.sent if m.get("method") == "thread/start"]
+    assert len(starts) == 2
+    for params in starts:
+        assert params.get("serviceTier") == tier and params["model"] == "gpt-6.1-terra"
+        assert params["ephemeral"] and params["sandbox"] == "read-only"
+    assert all(m["params"]["effort"] == "low" for m in t.sent if m.get("method") == "turn/start")
+
+
 def test_tool_call_lines_stream_out_and_codex_gets_an_answer():
     async def turn(t):
         await t.from_codex.put(note("item/started", item={"type": "reasoning", "id": "r"}))

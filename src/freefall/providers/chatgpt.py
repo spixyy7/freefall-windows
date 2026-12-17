@@ -55,8 +55,8 @@ MAX_LINES_PER_CALL = 24
 MAX_LINE_CHARS = 2000
 
 TOOL_DESCRIPTION = (
-    "Hand Freefall the next command lines to run on the user's Mac. Each string is one command in the "
-    'Freefall grammar from your instructions (for example: press cmd+t, click 412 230, type "hello", '
+    "Hand Freefall the next command lines to run on the user's computer. Each string is one command in the "
+    'Freefall grammar from your instructions (for example: press tab, click 412 230, type "hello", '
     'done "summary"). Freefall checks every line with its safety gate before anything happens.'
 )
 TOOL_SPEC: dict[str, Any] = {
@@ -753,6 +753,7 @@ class ChatGPTProvider:
         codex_bin: str | None = None,
         workdir: str | None = None,
         effort: str = "low",
+        speed: str = "",
         argv: list[str] | None = None,
         transport_factory: Callable[[list[str], str | None], Transport] | None = None,
         turn_timeout_s: float = 90.0,
@@ -762,6 +763,8 @@ class ChatGPTProvider:
         self.codex_bin = codex_bin
         self.workdir = workdir
         self.effort = effort
+        self.speed = speed
+        self._connecting = asyncio.Lock()
         self._argv = argv
         self._factory = transport_factory
         self.turn_timeout_s = turn_timeout_s
@@ -775,6 +778,12 @@ class ChatGPTProvider:
         return self._argv
 
     async def _client(self) -> CodexClient:
+        # A first request can arrive during warm-up. Share the CLI probes as
+        # well as the process, but never share a turn or an ephemeral thread.
+        async with self._connecting:
+            return await self._connect()
+
+    async def _connect(self) -> CodexClient:
         argv = await asyncio.to_thread(self._launch) if self._argv is None else self._argv
         if self.workdir:
             Path(self.workdir).mkdir(mode=0o700, parents=True, exist_ok=True)
@@ -803,6 +812,9 @@ class ChatGPTProvider:
             p["cwd"] = self.workdir
         if self.model:
             p["model"] = self.model
+        # An omitted tier inherits the user's own Codex configuration.
+        if self.speed in ("fast", "standard"):
+            p["serviceTier"] = "priority" if self.speed == "fast" else "default"
         return p
 
     async def stream(
@@ -971,5 +983,6 @@ def create(model: str, config: Any) -> ChatGPTProvider:
         codex_bin=find_codex(config),
         workdir=str(data_dir / "chatgpt-workdir"),
         effort=(effort := getattr(config, "codex_effort", "low")),
+        speed=getattr(config, "codex_speed", ""),
         turn_timeout_s=LONG_TURN_S if effort in LONG_EFFORTS else 90.0,
     )

@@ -93,6 +93,79 @@ def test_shortcuts_that_are_taken_are_named_to_every_ai():
         assert ("use a menu or button instead: Control+T." in asked[-1]) is free
 
 
+def test_gpt_simple_commands_use_the_host_and_session_before_prompt_hints(monkeypatch):
+    class Bridge:
+        def __init__(self):
+            self.calls = []
+
+        async def call(self, op, **args):
+            self.calls.append((op, args))
+            assert op == "run_task", "the planner already waits for a fresh frame and its controls"
+            return dict(state="done", notes=["ok"])
+
+    async def go():
+        t = talk.Talk(
+            dict(
+                app="Mail",
+                ai="chatgpt",
+                switch=True,
+                whole=True,
+                free=True,
+                memory=True,
+                notes=["Open Chrome"],
+                reserved=["Control+T"],
+            )
+        )
+        hands, opened = Bridge(), []
+
+        async def use(name):
+            opened.append(name)
+            return "blocked" if name == "Excel" else ""
+
+        t.use_app = use
+        mind = talk.Planner(hands, "English", t)
+        assert await mind.ask("Otvori Brave.") == "Brave"
+        with pytest.raises(RuntimeError, match="go-blocked"):
+            await mind.ask("Open Excel")
+        assert opened == ["Brave", "Excel"] and not hands.calls
+        assert await mind.ask("Skroluj dole!") == ""
+        assert hands.calls == [("run_task", {"text": "scroll down", "mode": "drive"})]
+        for text in ["Open Chrome and type a reply", "don't open Chrome", "open Word\nthen send", "open a new tab"]:
+            assert await mind.ask(text) == "ok"
+            prompt = hands.calls[-1][1]["text"]
+            assert text in prompt and "Control+T" in prompt and "Open Chrome" in prompt
+        assert len(opened) == 2
+        t.free = False
+        assert await mind.quick("Open Brave") is None
+        t.free, t.switch = True, False
+        assert await mind.quick("Open Brave") is None
+        t.switch, t.limits = True, limits.Limits(press=False, scroll=False)
+        assert await mind.quick("Open Brave") is None and await mind.quick("scroll down") is None
+
+    monkeypatch.setattr(talk.sound, "there", lambda: False)
+    asyncio.run(go())
+
+
+@pytest.mark.parametrize("speed", ["", "fast", "standard", "unknown"])
+def test_chatgpt_speed_reaches_only_the_codex_planner(speed, monkeypatch):
+    monkeypatch.delenv("FREEFALL_CODEX_SPEED", raising=False)
+
+    async def go(ai):
+        t = talk.Talk(dict(app="Mail", ai=ai, speed=speed, effort="low"))
+
+        async def part(*args, **kw):
+            expected = speed if ai == "chatgpt" and speed in ("fast", "standard") else None
+            assert kw["env"].get("FREEFALL_CODEX_SPEED") == expected
+            raise RuntimeError("checked")
+
+        t.part = part
+        with pytest.raises(RuntimeError, match="checked"):
+            await t.start_brain()
+
+    for ai in ["chatgpt", "openai:gpt-6-luna", "claude"]:
+        asyncio.run(go(ai))
+
+
 def test_a_question_reads_like_a_sentence():
     assert talk.readable('press #12 (button "Send")') == 'press button "Send"'
     assert talk.readable('type #1 "Pip" (field "Name")') == 'type "Pip" in field "Name"'

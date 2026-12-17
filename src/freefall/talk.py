@@ -18,6 +18,7 @@ More that can be in it:
     "access": "key"          use the key in FREEFALL_TALK_KEY; "plan": never one, only the plan signed in with
     "address": "https://..." where the server is, for an AI on one's own server
     "effort": "high"         how long the AI thinks: low, medium, high, xhigh or max
+    "speed": "fast"          ChatGPT only: "standard", "fast" or "" to follow Codex
     "whole": true            it sees the whole display the app is on. It still acts in the app only.
     "never": ["KeePass"]     programs that are black in that picture
     "only": ["Excel"]        every other program is black in it
@@ -87,13 +88,12 @@ import re
 import secrets
 import shutil
 import socket
-import subprocess
 import sys
 import time
 from contextlib import suppress
 from pathlib import Path
 
-from . import sound, talk_ai
+from . import instant, sound, talk_ai
 from .audio.utterance import is_stop
 from .mcp import Bridge
 from .safety import limits as limits_
@@ -393,6 +393,34 @@ class Claude:
 
 TAKEN = "These shortcuts are taken and refused, use a menu or button instead: {}."
 
+# Match only a whole, unambiguous request. A name still goes through the
+# host's blocked/allowed lists and its normal app-switch confirmation.
+_OPEN_APP = re.compile(r"(?:open|launch|switch to|otvori|pokreni|отвори|покрени) (.+)")
+_APPS = {
+    "brave": "Brave",
+    "chrome": "Google Chrome",
+    "google chrome": "Google Chrome",
+    "edge": "Microsoft Edge",
+    "microsoft edge": "Microsoft Edge",
+    "firefox": "Firefox",
+    "notepad": "Notepad",
+    "calculator": "Calculator",
+    "kalkulator": "Calculator",
+    "калкулатор": "Calculator",
+    "spotify": "Spotify",
+    "excel": "Excel",
+    "word": "Word",
+    "discord": "Discord",
+    "spale studio": "SpaleStudio",
+    "spalestudio": "SpaleStudio",
+}
+_SCROLL = {
+    "skroluj dole": "scroll down",
+    "skroluj gore": "scroll up",
+    "скролуј доле": "scroll down",
+    "скролуј горе": "scroll up",
+}
+
 
 class Planner:
     """Any other AI: the brain plans with it, and is asked how it went."""
@@ -410,6 +438,10 @@ class Planner:
 
     async def ask(self, text: str) -> str:
         self.words = text
+        if self.talk and (self.talk.ai == CHATGPT or self.talk.ai.startswith("openai:")):
+            quick = await self.quick(text)
+            if quick is not None:
+                return quick
         if self.talk is None or not sound.there():
             return await self.with_notes(text)
         try:
@@ -434,6 +466,29 @@ class Planner:
             now, _ = await self.talk.volume(to=int(number))
         rest = (note[: wanted.start()] + note[wanted.end() :]).strip()
         return rest if word and rest else f"{rest} {now}%".strip()
+
+    async def quick(self, text: str) -> str | None:
+        # Use the spoken words alone, before a note, language or other hint
+        # can turn a simple command into a model task (or the reverse).
+        t = self.talk
+        if not t or not t.free or "\n" in text or "\r" in text:
+            return None
+        words = " ".join(text.casefold().rstrip(" .!").split())
+        opening = _OPEN_APP.fullmatch(words)
+        if opening and t.switch and t.limits.press and (name := _APPS.get(opening[1])):
+            await self.go(name)
+            if not t.front:
+                raise RuntimeError("go-none")
+            return name
+        # The session's own instant commands still go through the normal
+        # mode, safety gate, screen freshness and client acknowledgement.
+        command = _SCROLL.get(words, words)
+        if t.app and t.limits.scroll and command.startswith(("scroll ", "page ")):
+            intent = instant.match(command, platform="windows")
+            if intent and intent.kind == "scroll":
+                await self.run_task(command)
+                return ""
+        return None
 
     async def with_notes(self, text: str) -> str:
         if self.talk is None or self.talk.notes is None:
@@ -491,21 +546,22 @@ class Planner:
             raise RuntimeError("go-" + why)
 
     async def plan(self, text: str) -> str:
-        # The client sends the app's controls a moment after its first picture.
-        # Without them the AI clicks points, and a question could not say what on.
-        for _ in range(15):
-            if (await self.hands.call("observe")).get("elements"):
-                break
-            await asyncio.sleep(0.2)
+        # Session.plan waits for a fresh frame and Brain waits for that
+        # frame's controls. An empty control table is valid on Windows.
         if self.talk is not None and self.talk.free and self.talk.reserved:
             # ctrl+t can be the user's own key for this, and a new tab was then never opened.
             text += f"\n\n({TAKEN.format(', '.join(self.talk.reserved))})"
         if self.language:
             text += f"\n\n(Write your closing note in {self.language}.)"
+        return await self.run_task(text)
+
+    async def run_task(self, text: str) -> str:
         mode = "drive" if self.talk is not None and self.talk.free else "background"
         task = await self.hands.call("run_task", text=text, mode=mode)
+        delay = 0.05
         while task["state"] not in ("done", "stopped"):
-            await asyncio.sleep(0.25)
+            await asyncio.sleep(delay)
+            delay = min(0.25, delay * 2)
             task = await self.hands.call("task_status", id=task["task_id"])
         note = (task.get("notes") or [""])[-1]
         if task["state"] == "stopped":
@@ -531,6 +587,7 @@ class Talk:
         self.seconds = max(10, min(3600, int(setup.get("seconds") or 120)))
         self.limits = limits_.parse(json.dumps(setup.get("limits") or {}))
         self.effort = str(setup.get("effort") or "")
+        self.speed = setup.get("speed") if setup.get("speed") in ("fast", "standard") else ""
         self.whole = setup.get("whole") is True
         self.never = names(setup.get("never") or [])
         self.only = None if setup.get("only") is None else names(setup["only"])
@@ -590,6 +647,8 @@ class Talk:
             provider = "chatgpt:" + self.model
             if self.effort:
                 effort = dict(FREEFALL_CODEX_EFFORT=self.effort)
+            if self.speed:
+                effort["FREEFALL_CODEX_SPEED"] = self.speed
         else:
             provider = self.ai
             if self.effort:
@@ -730,12 +789,14 @@ class Talk:
                 if not app:
                     return
                 await self.start_client()
-            # Its first picture and controls are on their way.
-            for _ in range(25):
-                with suppress(ValueError, OSError):
-                    if (await self.hands.call("observe")).get("elements"):
-                        break
-                await asyncio.sleep(0.15)
+            # Claude uses the external bridge. The built-in planner already
+            # waits for controls on the frame it actually sends to the AI.
+            if self.ai == CLAUDE:
+                for _ in range(25):
+                    with suppress(ValueError, OSError):
+                        if (await self.hands.call("observe")).get("elements"):
+                            break
+                    await asyncio.sleep(0.15)
             with suppress(ValueError, OSError):
                 await self.hands.call("request", text=self.request)
 

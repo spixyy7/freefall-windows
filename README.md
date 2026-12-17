@@ -24,6 +24,7 @@ This repository is for those who want the engine on its own: to run it from a te
 - **Limits held by Freefall, not by the AI**: pictures, pressing, typing, keys and scrolling on or off; sending, deleting, paying and other risky steps on `always`, `ask` or `never`. Password fields and sign-ins are refused in every case. A risky step is recognised by what a control is called, so a badly named one can slip past: start with something small and stay at the computer.
 - **Scrolling and swiping that work on Windows**: a scroll is turned into wheel steps, a drag into a movement that pages follow.
 - **The arrow**, as on macOS: with `"arrow": "#FF7246"` (any colour) it flies to where the AI is about to act, a moment before it does, and gets a check mark when the request is done. Clicks go through it and no capture shows it.
+- **ChatGPT speed** in `freefall talk` follows Codex by default. Set `"speed": "standard"` or `"speed": "fast"` in the setup message to choose the processing speed for that session. Fast can use more of your plan. The model and reasoning effort remain separate choices.
 - **Sound volume**: the AI can turn it up, down or off, which no window has a button for.
 - **`freefall-claude`**: opens Claude Code with exactly one app of yours to look at and use. See [`scripts/freefall-claude.ps1`](scripts/freefall-claude.ps1).
 
@@ -46,7 +47,7 @@ cd "$env:LOCALAPPDATA\Programs\Freefall"
 Check the download against the SHA-256 in the release notes:
 
 ```powershell
-Get-FileHash .\Freefall-0.2.0-windows.3-setup.exe
+Get-FileHash .\Freefall-0.2.0-windows.4-setup.exe
 ```
 
 From source, with Rust and Python 3.11 or newer:
