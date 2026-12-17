@@ -731,6 +731,14 @@ def build_input(messages: Sequence[Message], images: Sequence[Frame]) -> tuple[s
     return TOOL_PREAMBLE + system, items
 
 
+# Once the lines have come, how long a turn may go on. Codex only closes it
+# then, which takes it about two seconds, and the next step waits for that.
+# More lines in a second call come within this.
+CLOSING_S = 0.4
+# The most thinking takes longer than the usual limit of a turn.
+LONG_EFFORTS, LONG_TURN_S = ("xhigh", "max", "ultra"), 300.0
+
+
 class ChatGPTProvider:
     """Plans with the user's ChatGPT plan through their own Codex CLI."""
 
@@ -837,12 +845,20 @@ class ChatGPTProvider:
             # wait_for: on Python 3.11, wait_for drops a cancel that lands as
             # the message arrives, and the brain then waits forever for a
             # turn it cancelled (an early done during the Codex turn).
-            deadline = asyncio.get_running_loop().time() + self.turn_timeout_s
+            now = asyncio.get_running_loop().time
+            deadline = now() + self.turn_timeout_s
+            handed_in = 0.0  # when the lines came, which is all a turn is for
             while True:
-                if deadline - asyncio.get_running_loop().time() <= 0:
-                    raise TimeoutError
-                async with asyncio.timeout_at(deadline):
-                    msg = await queue.get()
+                until = min(deadline, handed_in + CLOSING_S) if handed_in else deadline
+                try:
+                    if until - now() <= 0:
+                        raise TimeoutError
+                    async with asyncio.timeout_at(until):
+                        msg = await queue.get()
+                except TimeoutError:
+                    if not handed_in:
+                        raise
+                    break  # it only says goodbye now, and the next step waits for that
                 if msg is None:
                     raise ProviderError(
                         "the Codex CLI stopped mid-turn"
@@ -876,6 +892,8 @@ class ChatGPTProvider:
                             sent_lines += 1
                             yield Delta(line + "\n", attempt_len, attempt)
                             attempt_len += len(line) + 1
+                        if lines:
+                            handed_in = now()
                         continue
                     await self._deny(client, msg)
                     raise ProviderError(
@@ -898,6 +916,7 @@ class ChatGPTProvider:
                     err = params.get("error") or {}
                     raise ProviderError(f"Codex error: {str(err.get('message') or 'unknown')[:200]}")
                 elif method == "error":
+                    handed_in = 0.0  # it goes on, perhaps with more lines
                     # Codex retries the request but continues the reply: a
                     # tool call it finished was saved before it ran, so the
                     # retry does not write those lines again. Only the failed
@@ -951,5 +970,6 @@ def create(model: str, config: Any) -> ChatGPTProvider:
         model,
         codex_bin=find_codex(config),
         workdir=str(data_dir / "chatgpt-workdir"),
-        effort=getattr(config, "codex_effort", "low"),
+        effort=(effort := getattr(config, "codex_effort", "low")),
+        turn_timeout_s=LONG_TURN_S if effort in LONG_EFFORTS else 90.0,
     )

@@ -50,6 +50,33 @@ def test_always_answers_the_next_question_about_the_same(said):
     ]  # fmt: skip
 
 
+def test_every_ai_is_said_to_work_once_a_step_came_back(monkeypatch):
+    """Only Claude Code tells what it does; with Codex the host said "thinking" to the end."""
+    said = []
+    monkeypatch.setattr(talk, "say", lambda event, **data: said.append(event))
+
+    class Out:
+        def __init__(self, *lines):
+            self.lines = [f"{x}\n".encode() for x in lines]
+
+        async def readline(self):
+            return self.lines.pop(0) if self.lines else b""
+
+    async def go(ai):
+        t = talk.Talk(dict(app="Mail", ai=ai, switch=True))
+        for _ in range(2):
+            t.working, t.acted, t.client = True, False, type("C", (), {})()
+            t.client.stdout = Out("c_000000000001 ok=true ", "c_000000000002 ok=true ")
+            with contextlib.suppress(Exception):
+                await t.listen_to(t.client)
+
+    asyncio.run(go("chatgpt"))
+    assert [e for e in said if e == "doing"] == ["doing"] * 2, "once for each request"
+    said.clear()
+    asyncio.run(go("claude"))
+    assert "doing" not in said, "it says so itself"
+
+
 def test_a_question_reads_like_a_sentence():
     assert talk.readable('press #12 (button "Send")') == 'press button "Send"'
     assert talk.readable('type #1 "Pip" (field "Name")') == 'type "Pip" in field "Name"'

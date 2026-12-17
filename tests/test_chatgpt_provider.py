@@ -671,6 +671,36 @@ def test_stopping_mid_turn_interrupts_codex():
     assert any(m.get("method") == "turn/interrupt" for m in t.sent)
 
 
+def test_the_goodbye_after_the_lines_is_not_waited_for():
+    async def turn(t):
+        for n, line in ((7, "press cmd+t"), (8, "type hello")):
+            await t.from_codex.put(
+                {"id": n, **note("item/tool/call", callId=f"c{n}", tool="freefall_commands", arguments={"lines": [line]})}
+            )
+        # ... and turn/completed never comes.
+
+    async def consume(p):
+        t0 = asyncio.get_running_loop().time()
+        got = [chunk async for chunk in p.stream(MSGS)]
+        took = asyncio.get_running_loop().time() - t0
+        await asyncio.sleep(0.05)
+        return got, took
+
+    (got, took), t = run_memory(turn, consume)
+    assert got == ["press cmd+t\n", "type hello\n"], "a second call still counts"
+    assert took < 3 * chatgpt.CLOSING_S
+    assert any(m.get("method") == "turn/interrupt" for m in t.sent)
+
+
+def test_the_most_thinking_gets_the_time_for_it():
+    class Config:
+        data_dir, codex_effort = ".", "max"
+
+    assert chatgpt.create("", Config()).turn_timeout_s == chatgpt.LONG_TURN_S
+    Config.codex_effort = "high"
+    assert chatgpt.create("", Config()).turn_timeout_s == 90
+
+
 # ---------------------------------------------------------------- the stub process
 def test_stub_process_round_trip_is_locked_down_on_the_wire(codex):
     p = provider_for(codex)

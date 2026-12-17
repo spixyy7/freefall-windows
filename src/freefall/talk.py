@@ -537,6 +537,7 @@ class Talk:
         arrow = setup.get("arrow")
         self.arrow = arrow if isinstance(arrow, str) and re.fullmatch("#[0-9a-fA-F]{6}", arrow) else ""
         self.working = False
+        self.acted = False  # a step of this request was carried out
         self.notes = notes_of(setup.get("notes") or []) if setup.get("memory") is True else None
         self.known = self.notes  # the notes the AI has been told
         if self.effort not in EFFORTS or not (self.app or self.switch):
@@ -817,6 +818,11 @@ class Talk:
         why = "error"
         while line := await client.stdout.readline():
             text = line.decode("utf-8", "replace").strip()
+            if self.working and not self.acted and self.ai != CLAUDE and re.match(r"c_\d+ ok=", text):
+                # Claude says itself what it does. Of any other AI this is the
+                # first that is known of it: a step came back from the app.
+                self.acted = True
+                say("doing", lines=[])
             if text.startswith("ask "):
                 _, key, summary = text.split(" ", 2)
                 about = [k for k in key.split("_")[1:] if k in limits_.KINDS]  # WireGate.ask
@@ -871,7 +877,7 @@ class Talk:
     async def ask(self, text: str, app: str | None = None) -> None:
         t = time.perf_counter()
         self.request = text
-        self.working, done = True, False
+        self.working, self.acted, done = True, False, False
         self.show()
         try:
             async with self.moving:

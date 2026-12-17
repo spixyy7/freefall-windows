@@ -46,7 +46,7 @@ cd "$env:LOCALAPPDATA\Programs\Freefall"
 Check the download against the SHA-256 in the release notes:
 
 ```powershell
-Get-FileHash .\Freefall-0.2.0-windows.2-setup.exe
+Get-FileHash .\Freefall-0.2.0-windows.3-setup.exe
 ```
 
 From source, with Rust and Python 3.11 or newer:

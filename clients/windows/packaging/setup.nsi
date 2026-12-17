@@ -1,7 +1,7 @@
 ; Freefall-setup.exe: the folder of out\stage in one file that installs itself,
 ; for this user only and without administrator rights.
 ;
-;   makensis /DVERSION=0.2.0-windows.2 setup.nsi      ->  out\Freefall-<version>-setup.exe
+;   makensis /DVERSION=0.2.0-windows.3 setup.nsi      ->  out\Freefall-<version>-setup.exe
 ;
 ; Freefall-setup.exe /S installs without a window, uninstall.exe /S removes it.
 Unicode true
@@ -10,7 +10,7 @@ SetCompressor /SOLID lzma
 RequestExecutionLevel user
 
 !ifndef VERSION
-  !error "give the version: makensis /DVERSION=0.2.0-windows.2 setup.nsi"
+  !error "give the version: makensis /DVERSION=0.2.0-windows.3 setup.nsi"
 !endif
 !define UNINSTALL_KEY "Software\Microsoft\Windows\CurrentVersion\Uninstall\Freefall for Windows"
 
@@ -38,7 +38,7 @@ BrandingText "Freefall ${VERSION}"
 !insertmacro MUI_UNPAGE_INSTFILES
 !insertmacro MUI_LANGUAGE "English"
 
-VIProductVersion "0.2.0.2"
+VIProductVersion "0.2.0.3"
 VIAddVersionKey "ProductName" "Freefall for Windows"
 VIAddVersionKey "FileDescription" "Freefall for Windows setup"
 VIAddVersionKey "FileVersion" "${VERSION}"

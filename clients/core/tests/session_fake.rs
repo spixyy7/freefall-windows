@@ -153,6 +153,37 @@ fn commands_inherit_the_batch_frame_unless_they_name_their_own() {
     assert!(h.posted.borrow().is_empty());
 }
 
+/// A planner may think for a minute while a picture goes out twice a second and
+/// something on the screen changes all the time.
+#[test]
+fn a_command_may_come_a_minute_after_its_picture() {
+    let (mut c, mut brain, h) = session(Mode::Background, true);
+    h.tree.borrow_mut().push(button("Search", [600, 300, 80, 30], true));
+    h.tree.borrow_mut().push(button("0:00", [100, 100, 80, 30], true));
+    let mut first = Value::Null;
+    for second in 0..120 {
+        h.tree.borrow_mut()[1].title = Some(format!("0:{second:02}"));
+        assert!(c.capture_once().unwrap());
+        brain.expect("media");
+        brain.expect("media.frame.meta");
+        let table = brain.expect("ax.elements");
+        if second == 0 {
+            first = table;
+        }
+    }
+    let all = first["elements"].as_array().unwrap();
+    let search = &all.iter().find(|e| e["title"] == "Search").unwrap()["n"];
+    let r = command(
+        &mut brain,
+        &mut c,
+        json!([
+            {"cmd_id": "c1", "line": "click 10 10", "frame_seq": 1, "mode": "background"},
+            {"cmd_id": "c2", "line": format!("press #{search}"), "frame_seq": 1, "mode": "background", "element": {"table": first["table"], "n": search}},
+        ]),
+    );
+    assert!(r.iter().all(|r| r["ok"] == true), "{r:?}");
+}
+
 #[test]
 fn full_screen_dry_run_plans_and_posts_nothing() {
     let (mut c, mut brain, h) = session(Mode::DryRun, false);

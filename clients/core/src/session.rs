@@ -64,8 +64,13 @@ impl ClientConfig {
 /// Drains the user's input since the last call (the OS monitor).
 pub type UserMonitor = Box<dyn FnMut() -> Vec<UserEvent>>;
 
-const KEEP_FRAMES: usize = 16;
-const KEEP_TABLES: usize = 8;
+/// How far back a command may refer. A planner that thinks for a while answers
+/// about the picture it was given: with 16 pictures at two a second, every
+/// command of an AI that took longer than eight seconds was refused, and one
+/// about an element after four. Where an element is now is read again anyway,
+/// and a place in a frame is two small rectangles.
+const KEEP_FRAMES: usize = 1200;
+const KEEP_TABLES: usize = 240;
 
 const POINTER_REFUSAL_HINT: &str =
     "Background pointer input refused. Check that the requested point is inside the target window and unobstructed.";
