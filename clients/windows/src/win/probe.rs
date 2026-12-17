@@ -6,11 +6,11 @@ use std::ffi::c_void;
 
 use freefall_client_core::privacy::{ProcessProbe, WindowInfo};
 use windows::Win32::Foundation::{CloseHandle, FILETIME, HANDLE, HWND, LPARAM, POINT, RECT, WAIT_TIMEOUT};
-use windows::Win32::Graphics::Gdi::{GetWindowRgnBox, RGN_ERROR};
 use windows::Win32::Graphics::Dwm::{DWMWA_CLOAKED, DWMWA_EXTENDED_FRAME_BOUNDS, DwmGetWindowAttribute};
+use windows::Win32::Graphics::Gdi::{GetWindowRgnBox, RGN_ERROR};
 use windows::Win32::System::Threading::{
-    GetProcessTimes, OpenProcess, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE,
-    QueryFullProcessImageNameW, WaitForSingleObject,
+    GetCurrentProcessId, GetProcessTimes, OpenProcess, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION,
+    PROCESS_SYNCHRONIZE, QueryFullProcessImageNameW, WaitForSingleObject,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     EnumChildWindows, EnumWindows, GA_ROOT, GWL_EXSTYLE, GetAncestor, GetClassNameW, GetForegroundWindow,
@@ -149,7 +149,14 @@ pub fn raw_windows() -> Vec<RawWindow> {
     if unsafe { EnumWindows(Some(collect), LPARAM(&mut hwnds as *mut Vec<HWND> as isize)) }.is_err() {
         return Vec::new();
     }
-    hwnds.into_iter().map(raw_window).collect()
+    // Our own (the arrow) is nothing to share, to act on or to hide.
+    // SAFETY: a plain read.
+    let ours = unsafe { GetCurrentProcessId() };
+    hwnds
+        .into_iter()
+        .filter(|h| pid_of(*h) != ours)
+        .map(raw_window)
+        .collect()
 }
 
 fn class_name(h: HWND) -> String {

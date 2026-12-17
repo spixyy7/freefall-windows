@@ -4,16 +4,17 @@
 //! Drive mode: SendInput records tagged with EVENT_TAG in dwExtraInfo,
 //! refused while the user holds a modifier (keys the agent holds aside), kept
 //! on the target's window in Private mode, and off every program the user
-//! keeps from it in free mode; what the agent holds is tracked
-//! and released (`keys::drive`, `Input::release_all`).
+//! keeps from it in free mode, where the user's pointer also goes right back
+//! (`keys::Mouse`); what the agent holds is tracked and released (`keys::drive`, `Input::release_all`).
 
 use std::time::Duration;
 
-use freefall_client_core::backend::Input;
+use freefall_client_core::backend::{Input, Show};
 use freefall_client_core::plan::{Held, PlannedEvent};
 use freefall_client_core::privacy::{TargetBinding, Veil};
 use freefall_client_core::protocol::Mode;
 use windows::Win32::Foundation::{HWND, LPARAM, POINT, WPARAM};
+use windows::Win32::Graphics::Dwm::DwmFlush;
 use windows::Win32::Graphics::Gdi::ScreenToClient;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     GetAsyncKeyState, GetKeyboardLayout, HKL, INPUT, INPUT_0, INPUT_KEYBOARD, INPUT_MOUSE, KEYBD_EVENT_FLAGS,
@@ -26,9 +27,10 @@ use windows::Win32::UI::WindowsAndMessaging::{
     SM_YVIRTUALSCREEN, SetForegroundWindow, WindowFromPoint,
 };
 
+use super::arrow::Arrow;
 use super::{monitor, probe};
 use crate::background::{self, Msg};
-use crate::keys::{self, EXTRA_INFO, Place, Record};
+use crate::keys::{self, EXTRA_INFO, Mouse, Place, Record};
 use crate::winlist;
 
 /// Holds what the agent holds down in drive mode, so the modifier guard
@@ -38,6 +40,11 @@ pub struct WinInput {
     held: Held,
     /// Free mode: where input may go is said by this instead of a target.
     free: Option<Veil>,
+    arrow: Option<Arrow>,
+    /// Free mode: the user's pointer, while the agent has it.
+    mouse: Mouse,
+    /// Free mode: the last press of this request that was handed to a window.
+    handed: Option<Vec<PlannedEvent>>,
 }
 
 /// Free mode: what is at a point, for `keys::require_allowed`.
@@ -205,6 +212,59 @@ fn send(records: &[Record]) -> usize {
     unsafe { SendInput(&inputs, size_of::<INPUT>() as i32) as usize }
 }
 
+/// The window that takes all of this as messages, so that the user's pointer
+/// stays out of it and both work at the same time: a browser's, or that of a
+/// program built on one. Others ask Windows where the pointer is.
+fn takes_messages(events: &[PlannedEvent]) -> Option<TargetBinding> {
+    let (mut at, mut window) = (None, None);
+    for e in events {
+        match e {
+            PlannedEvent::MouseMove { x, y } => at = Some((*x, *y)),
+            PlannedEvent::MouseDown { .. } | PlannedEvent::MouseUp { .. } | PlannedEvent::Scroll { .. } => {
+                let (x, y) = at?;
+                let (pid, class, _) = probe::at(x, y)?;
+                if !class.starts_with("Chrome_WidgetWin") || window.is_some_and(|w| w != pid) {
+                    return None;
+                }
+                window = Some(pid);
+            }
+            PlannedEvent::Sleep { .. } => {}
+            _ => return None,
+        }
+    }
+    let pid = window?;
+    Some(TargetBinding {
+        pid,
+        start_time: probe::start_time(pid)?,
+    })
+}
+
+fn cursor() -> POINT {
+    let mut at = POINT::default();
+    // SAFETY: a plain read; the corner when there is no pointer to read.
+    let _ = unsafe { GetCursorPos(&mut at) };
+    at
+}
+
+/// Send what the agent does with the mouse and give the user theirs back.
+/// Answers how many of `records` went out.
+fn send_and_give_back(mouse: &mut Mouse, records: &[Record], screen: keys::VirtualScreen) -> usize {
+    if !mouse.drags() && records.iter().any(|r| matches!(r, Record::Mouse { .. })) {
+        // Right after the screen was drawn, so the pointer is back before it is
+        // drawn again: otherwise it flickers.
+        // SAFETY: no arguments.
+        let _ = unsafe { DwmFlush() };
+    }
+    let at = cursor();
+    let all = mouse.borrow(records, [at.x, at.y], screen);
+    let back = all.len() > records.len();
+    let sent = send(&all);
+    if sent < all.len() && back {
+        send(&all[records.len()..]);
+    }
+    sent.min(records.len())
+}
+
 /// The virtual screen and the foreground thread's keyboard layout.
 fn screen_and_layout() -> (keys::VirtualScreen, HKL) {
     // SAFETY: system metrics and the foreground thread's layout are plain reads.
@@ -262,10 +322,13 @@ fn bring_forward(x: f64, y: f64) -> bool {
 }
 
 impl WinInput {
-    pub fn new(free: Option<Veil>) -> WinInput {
+    pub fn new(free: Option<Veil>, arrow: Option<Arrow>) -> WinInput {
         WinInput {
             held: Held::default(),
             free,
+            arrow,
+            mouse: Mouse::default(),
+            handed: None,
         }
     }
 
@@ -276,9 +339,7 @@ impl WinInput {
             &keys::held_vks(&self.held),
         )?;
         if let Some(veil) = &self.free {
-            let mut cursor = POINT::default();
-            // SAFETY: a plain read.
-            let _ = unsafe { GetCursorPos(&mut cursor) };
+            let cursor = cursor();
             let behind = std::cell::Cell::new(None);
             let place = |x: f64, y: f64| {
                 let p = place(veil, x, y);
@@ -300,15 +361,39 @@ impl WinInput {
                     _ => why,
                 });
             }
+            // The same press again: the first one did nothing, as in a window's
+            // title bar, or when the page lets Windows do the dragging. That
+            // takes the real pointer.
+            let presses = events.iter().any(|e| matches!(e, PlannedEvent::MouseDown { .. }));
+            let again = presses && self.handed.as_deref() == Some(events);
+            self.handed = None;
+            if let Some(window) = takes_messages(events).filter(|_| !again && self.held.is_empty()) {
+                self.handed = presses.then(|| events.to_vec());
+                let done = background(events, window);
+                self.give_back();
+                return done;
+            }
+            if events
+                .iter()
+                .any(|e| matches!(e, PlannedEvent::MouseMove { .. } | PlannedEvent::MouseDown { .. }))
+            {
+                // SAFETY: GetAsyncKeyState only reads key state.
+                let down = |vk| unsafe { GetAsyncKeyState(vk as i32) } < 0;
+                let mine = self.held.names().iter().any(|n| n.starts_with("mouse_"));
+                // A click of theirs is over in a moment: worth waiting for.
+                for _ in 0..40 {
+                    if keys::button_guard(&down, mine).is_ok() {
+                        break;
+                    }
+                    std::thread::sleep(Duration::from_millis(25));
+                }
+                keys::button_guard(&down, mine)?;
+            }
         } else if let Some(target) = target {
             // Private mode: the pointer and the keys stay on the bound app,
             // as in background mode. Checked before anything is sent.
-            let mut cursor = POINT::default();
-            // SAFETY: plain reads; results are checked before use.
-            let (cursor, front) = unsafe {
-                let _ = GetCursorPos(&mut cursor);
-                (cursor, GetForegroundWindow())
-            };
+            // SAFETY: a plain read; the result is checked before use.
+            let (cursor, front) = (cursor(), unsafe { GetForegroundWindow() });
             let on_target = |x: f64, y: f64| {
                 // SAFETY: a plain query; the window is checked against the target.
                 owned_by(
@@ -343,6 +428,11 @@ impl WinInput {
             Some(veil) => !veil.bars(probe::program(probe::owner_of(HWND(w as *mut _)).0).as_deref()),
             None => target.is_none_or(|t| owned_by(HWND(w as *mut _), t)),
         };
+        let (mouse, own) = (&mut self.mouse, self.free.is_some());
+        let mut send = |records: &[Record]| match own {
+            true => send_and_give_back(mouse, records, screen),
+            false => send(records),
+        };
         let mut watch = keys::TypingWatch::new(&user_input, &modifiers, &front, &on_target);
         keys::drive(
             events,
@@ -365,6 +455,14 @@ impl Input for WinInput {
         "win32"
     }
 
+    fn show(&mut self, what: Show) -> Duration {
+        if let Show::Rest { .. } = what {
+            self.handed = None;
+            self.give_back();
+        }
+        self.arrow.as_ref().map_or(Duration::ZERO, |a| a.show(what))
+    }
+
     fn post(
         &mut self,
         events: &[PlannedEvent],
@@ -372,6 +470,9 @@ impl Input for WinInput {
         target: Option<TargetBinding>,
     ) -> Result<&'static str, String> {
         let events = &keys::by_hand(events)[..];
+        if let Some(arrow) = &self.arrow {
+            arrow.along(events);
+        }
         match mode {
             Mode::Background => background(events, target.ok_or("no_target_app")?),
             Mode::Drive => self.drive(events, target),
@@ -402,6 +503,16 @@ impl Input for WinInput {
 type Records = fn(&Held, keys::VirtualScreen, &dyn Fn(char) -> Option<i16>) -> Vec<keys::Record>;
 
 impl WinInput {
+    /// The user's pointer, from where a bare move left it, unless they have
+    /// taken it themselves.
+    fn give_back(&mut self) {
+        let at = cursor();
+        if self.mouse.left_alone([at.x, at.y]) {
+            let back = self.mouse.give_back(screen_and_layout().0);
+            send(back.as_slice());
+        }
+    }
+
     fn release_with(&mut self, records_for: Records) -> Result<Vec<String>, String> {
         if self.held.is_empty() {
             return Ok(Vec::new());
@@ -411,7 +522,11 @@ impl WinInput {
         let records = records_for(&self.held, screen, &layout_fn(layout));
         // Forget them either way: retrying a blocked release would only repeat.
         self.held.clear();
-        if send(&records) < records.len() {
+        let sent = match self.free {
+            Some(_) => send_and_give_back(&mut self.mouse, &records, screen),
+            None => send(&records),
+        };
+        if sent < records.len() {
             return Err(format!("input: Windows blocked releasing {}", names.join(", ")));
         }
         Ok(names)

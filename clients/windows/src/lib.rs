@@ -20,6 +20,7 @@
 //! The `win` module only calls the Windows APIs and is compiled on Windows
 //! (checked from a Mac with `make check-windows`).
 
+pub mod arrow;
 pub mod background;
 pub mod brain;
 pub mod frame;
@@ -123,7 +124,7 @@ fn real(a: &Args, output: impl FnMut(String)) -> Result<(), String> {
     win::init()?;
     let target = a.private.as_deref().map(win::find_target).transpose()?;
     let background = a.mode == freefall_client_core::protocol::Mode::Background;
-    let backends = win::backends(target, background, a.whole.clone(), a.free, a.frame)?;
+    let backends = win::backends(target, background, a.whole.clone(), a.free, a.frame, a.arrow)?;
     let monitor = win::monitor::Monitor::start()?;
     let hooks = RunHooks {
         // Unused without --private (full screen binds nothing).
@@ -160,7 +161,10 @@ mod tests {
         assert!(disclosure(&full).contains("Esc twice"));
         assert!(disclosure(&full).contains("yellow border"));
         let bare = runner::parse_args(&["--no-frame".to_string()]).unwrap();
-        assert!(!disclosure(&bare).contains("border"), "none is promised when there is none");
+        assert!(
+            !disclosure(&bare).contains("border"),
+            "none is promised when there is none"
+        );
         assert!(
             disclosure(&full).contains("running as administrator has focus"),
             "the hooks' known gap is said"

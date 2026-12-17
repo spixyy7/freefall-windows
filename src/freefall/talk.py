@@ -26,6 +26,7 @@ More that can be in it:
     "hands_off": ["MyApp"]   programs it sees then and never acts in: the one that asks the user, above all
     "reserved": ["Control+T"]  shortcuts it does not press then: those of the program that started this
     "frame": true            Windows keeps its yellow frame around what is captured
+    "arrow": "#FF7246"       an arrow of that colour shows where the AI acts, a moment before it does
     "memory": true           it may keep notes for later sessions when the user says so (below)
     "notes": ["..."]         the notes there are
     "switch": true           it may ask to go to another app (below). `app` can then be "".
@@ -142,7 +143,7 @@ type "text"               type where the cursor already is; \\n is a new line
 press KEY                 {keys}
 wait MS                   up to 10000
 
-To scroll or swipe, use the mouse: the point goes in the middle of what should move, not on its edge. A feed, or videos that follow one another, is a scroll: 600 is about one step, and one video is one step. Pictures side by side, or a story, have an arrow at the side to click; where there is none, drag across them. If nothing moved, try once over another spot, then press down or pagedown.
+To scroll or swipe, use the mouse: the point goes in the middle of what should move, not on its edge. A feed, or videos that follow one another, is a scroll: 600 is about one step, and one video is one step. Pictures side by side, or a story, have an arrow at the side to click; where there is none, drag across them. Both points of a drag lie on the picture itself, about a third and two thirds of its width, whichever way it goes: one that begins beside it moves nothing. If nothing moved, try once over another spot, then press down or pagedown.
 
 {how}
 
@@ -161,7 +162,7 @@ Use #N lines whenever the control is in the list: they work even when another wi
 
 # The whole screen, with the real mouse and keyboard.
 ANYWHERE = """\
-Use #N lines whenever the control is in the list. Click a point for everything else you see: the taskbar, the icons next to the clock and what opens from them, menus, a web page. Typing and keys go to the window in front, so click the field first. A click in a window that shows behind the one in front brings it to the front by itself. If the user moves the mouse or types while you act, your lines are cut short: look again and go on."""
+Use #N lines whenever the control is in the list. Click a point for everything else you see: the taskbar, the icons next to the clock and what opens from them, menus, a web page. Typing and keys go to the window in front, so click the field first. A click in a window that shows behind the one in front brings it to the front by itself. The user keeps their own mouse meanwhile. If they click or type while you act, your lines are cut short: look again and go on."""
 
 MEMORY = """\
 You have a memory that lasts: short notes the user asked you to keep, such as who somebody is in an app or how they want a task done. {notes}
@@ -533,6 +534,9 @@ class Talk:
         self.hands_off = names(setup.get("hands_off") or [])
         self.reserved = names(setup.get("reserved") or [])
         self.frame = setup.get("frame") is True
+        arrow = setup.get("arrow")
+        self.arrow = arrow if isinstance(arrow, str) and re.fullmatch("#[0-9a-fA-F]{6}", arrow) else ""
+        self.working = False
         self.notes = notes_of(setup.get("notes") or []) if setup.get("memory") is True else None
         self.known = self.notes  # the notes the AI has been told
         if self.effort not in EFFORTS or not (self.app or self.switch):
@@ -624,18 +628,27 @@ class Talk:
                 argv += ["--whole", "--never", "|".join(self.never)]
                 argv += [] if self.only is None else ["--only", "|".join(self.only)]
             argv += [] if self.frame else ["--no-frame"]
+            argv += ["--arrow", self.arrow] if self.arrow else []
             client = await self.part(*argv, stdin=asyncio.subprocess.PIPE)
             last = b""
             while line := await client.stdout.readline():
                 if line.startswith(b"session "):
                     self.client = client
                     self.ear = asyncio.create_task(self.listen_to(client))
+                    self.show()
                     return
                 last = line
             self.parts.remove(client)
             if attempt < 5:
                 await asyncio.sleep(0.5)
         raise RuntimeError("app: " + last.decode("utf-8", "replace").strip()[:200])
+
+    def show(self, done: bool = False) -> None:
+        """The arrow is there while a request is worked on, and the mouse the user's again after it."""
+        if (self.arrow or self.free) and self.client is not None and self.client.returncode is None:
+            word = b"busy\n" if self.working else b"done\n" if done else b"rest\n"
+            with suppress(OSError, RuntimeError):
+                self.client.stdin.write(word)
 
     async def end_client(self) -> None:
         client, self.client = self.client, None
@@ -858,6 +871,8 @@ class Talk:
     async def ask(self, text: str, app: str | None = None) -> None:
         t = time.perf_counter()
         self.request = text
+        self.working, done = True, False
+        self.show()
         try:
             async with self.moving:
                 pass
@@ -869,6 +884,7 @@ class Talk:
                 await self.hands.call("request", text=text)
             async with asyncio.timeout(self.seconds):
                 reply = await self.mind.ask(where + text if self.ai == CLAUDE else text)
+            done = True
             say("done", text=reply, seconds=round(time.perf_counter() - t, 1))
         except TimeoutError:
             await self.halt()
@@ -880,6 +896,9 @@ class Talk:
             # The tools refuse because the app they were for is gone.
             closed = isinstance(exc, ValueError) and self.client is None
             say("failed", why="app" if closed else why)
+        finally:
+            self.working = False
+            self.show(done)
 
     async def halt(self) -> None:
         """Nothing more is done: the brain first (it holds the app), then the AI."""

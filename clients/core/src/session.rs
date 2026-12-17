@@ -11,13 +11,13 @@ use std::time::{Duration, Instant};
 use serde::Serialize;
 use serde_json::{Value, json};
 
-use crate::backend::{AxAction, Backends};
+use crate::backend::{AxAction, Backends, Show};
 use crate::lines::{self, Line};
 use crate::media::{self, MediaKind};
 use crate::plan::{self, Mapping};
 use crate::privacy::{self, CaptureScope, FrameGuard, TargetBinding};
 use crate::protocol::*;
-use crate::safety::{self, ConfirmPolicy, Decision, InputArbiter, UserEvent};
+use crate::safety::{self, ConfirmPolicy, Decision, InputArbiter, UserEvent, UserEventKind};
 use crate::transport::{Incoming, Transport};
 
 #[derive(Debug, Clone)]
@@ -116,6 +116,8 @@ pub struct Client<T: Transport> {
     queue: VecDeque<WireCommand>,
     /// When the `wait` at the front of the queue is over.
     wake: Option<Instant>,
+    /// When the user has been shown where the command at the front acts.
+    landing: Option<(String, Instant)>,
     /// Results not sent yet.
     finished: Vec<CommandResult>,
     /// The last command that ran, for what `client.state` says of the focus.
@@ -157,6 +159,7 @@ impl<T: Transport> Client<T> {
             arbiter: InputArbiter::new(),
             queue: VecDeque::new(),
             wake: None,
+            landing: None,
             finished: Vec::new(),
             last_cmd: None,
             stopped: false,
@@ -444,7 +447,12 @@ impl<T: Transport> Client<T> {
     /// that is over. Returns early when a `wait` ends before `timeout`.
     pub fn pump(&mut self, timeout: Duration) -> Result<Option<BrainEvent>, String> {
         let left = |t: Instant| t.saturating_duration_since(Instant::now());
-        let timeout = self.wake.map_or(timeout, |t| timeout.min(left(t)));
+        let landing = self.landing.as_ref().map(|(_, t)| *t);
+        let timeout = self
+            .wake
+            .into_iter()
+            .chain(landing)
+            .fold(timeout, |least, t| least.min(left(t)));
         let text = match self.t.recv(timeout)? {
             // Only when nothing has arrived: a stop already sent comes first.
             None => return self.run_queue().map(|_| None),
@@ -466,6 +474,7 @@ impl<T: Transport> Client<T> {
                     // nothing stays held; the brain forgets its holds here too.
                     self.queue.clear();
                     self.wake = None;
+                    self.landing = None;
                     self.release_input();
                 }
                 self.labels.push(l.label.clone());
@@ -537,6 +546,19 @@ impl<T: Transport> Client<T> {
                 }
                 self.wake = None;
             }
+            // What shows the user where the agent acts goes there first. A
+            // takeover on the way is seen above.
+            if self.landing.as_ref().is_none_or(|(id, _)| *id != c.cmd_id) {
+                let on_its_way = match self.place_of(&c) {
+                    Some(at) => self.b.input.show(Show::At(at)),
+                    None => Duration::ZERO,
+                };
+                self.landing = Some((c.cmd_id.clone(), Instant::now() + on_its_way));
+            }
+            if self.landing.as_ref().is_some_and(|(_, t)| Instant::now() < *t) {
+                break;
+            }
+            self.landing = None;
             let result = self.execute(&c);
             self.last_cmd = Some(c.cmd_id.clone());
             self.finished.push(result);
@@ -552,6 +574,31 @@ impl<T: Transport> Client<T> {
         let results = std::mem::take(&mut self.finished);
         self.results.extend(results.iter().cloned());
         self.send(ev::COMMAND_RESULTS, &CommandResults { results })
+    }
+
+    /// Where on the screen a command acts, if it acts at a point.
+    fn place_of(&self, c: &WireCommand) -> Option<[f64; 2]> {
+        if self.stopped || self.cfg.mode.posts_nothing() {
+            return None;
+        }
+        let line = lines::parse(&c.line).ok()?;
+        let at = |m: &Mapping, x, y| m.to_global(x, y).ok().map(|(x, y)| [x, y]);
+        if let Line::PressElement { n } | Line::TypeElement { n, .. } | Line::FocusElement { n } = line {
+            let r = c.element.as_ref()?;
+            let (_, table) = self.tables.iter().find(|(t, _)| *t == r.table)?;
+            let el = table.iter().find(|e| e.n == Some(n))?;
+            let (_, m) = self.frames.back()?;
+            return at(m, el.x + el.w / 2, el.y + el.h / 2);
+        }
+        let (x, y) = line.point()?;
+        let seq = c.frame_seq.or(c.seq)?;
+        let (_, m) = self.frames.iter().find(|(s, _)| *s == seq)?;
+        at(m, x, y)
+    }
+
+    /// The program that started the client says that a request begins or is over.
+    pub fn show(&mut self, what: Show) {
+        self.b.input.show(what);
     }
 
     fn execute(&mut self, c: &WireCommand) -> CommandResult {
@@ -797,7 +844,11 @@ impl<T: Transport> Client<T> {
     /// in every mode. Both let go of whatever the agent holds.
     pub fn on_user_event(&mut self, e: UserEvent) -> Result<Decision, String> {
         let interrupts = !matches!(self.cfg.mode, Mode::Background | Mode::Guide);
-        let busy = interrupts && (!self.queue.is_empty() || !self.b.input.held().is_empty());
+        let holds = !self.b.input.held().is_empty();
+        // In free mode the user's pointer is theirs to move: the agent only
+        // borrows it. While it holds a button, moving would pull at what it drags.
+        let theirs = self.cfg.free && e.kind == UserEventKind::MouseMove && !holds;
+        let busy = interrupts && !theirs && (!self.queue.is_empty() || holds);
         let d = self.arbiter.observe(e, busy);
         let scope = match d {
             Decision::Ignore => return Ok(d),
@@ -812,6 +863,7 @@ impl<T: Transport> Client<T> {
         };
         let released = self.release_input();
         self.wake = None;
+        self.landing = None;
         let cmd_ids: Vec<String> = self.queue.drain(..).map(|c| c.cmd_id).collect();
         let at = self.now();
         self.finished.extend(cmd_ids.iter().map(|id| CommandResult {

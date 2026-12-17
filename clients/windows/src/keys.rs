@@ -305,6 +305,16 @@ pub fn modifier_guard(is_down: &dyn Fn(u16) -> bool, agent_holds: &[u16]) -> Res
     Ok(())
 }
 
+/// The same for the mouse: while the user holds a button, a click of the
+/// agent's would end what they drag.
+pub fn button_guard(is_down: &dyn Fn(u16) -> bool, agent_holds_one: bool) -> Result<(), String> {
+    const BUTTONS: [u16; 3] = [0x01, 0x02, 0x04];
+    if !agent_holds_one && BUTTONS.iter().any(|vk| is_down(*vk)) {
+        return Err("bad_command: the user holds a mouse button just now; try again".into());
+    }
+    Ok(())
+}
+
 /// The virtual keys of the keys the agent holds.
 pub fn held_vks(held: &Held) -> Vec<u16> {
     held.keys()
@@ -424,6 +434,8 @@ pub fn by_hand(events: &[PlannedEvent]) -> Vec<PlannedEvent> {
                 for i in 0..right.abs().max(below.abs()) {
                     if i > 0 {
                         out.push(PlannedEvent::Sleep { ms: 12 });
+                        // The mouse may have gone back to the user since (`Mouse`).
+                        out.extend(at.map(|(x, y)| PlannedEvent::MouseMove { x, y }));
                     }
                     out.push(PlannedEvent::Scroll {
                         dx: if i < right.abs() { -right.signum() } else { 0 },
@@ -452,13 +464,113 @@ pub fn by_hand(events: &[PlannedEvent]) -> Vec<PlannedEvent> {
                 }
                 at = Some((*x, *y));
             }
-            PlannedEvent::MouseDown { .. } => down = true,
+            PlannedEvent::MouseDown { .. } => {
+                // Two clicks in the same millisecond are one to some programs.
+                if let (Some(PlannedEvent::MouseUp { .. }), Some((x, y))) = (out.last(), at) {
+                    out.push(PlannedEvent::Sleep { ms: 60 });
+                    out.push(PlannedEvent::MouseMove { x, y });
+                }
+                down = true;
+            }
             PlannedEvent::MouseUp { .. } => down = false,
             _ => {}
         }
         out.push(e.clone());
     }
     out
+}
+
+const BUTTON_DOWN: u32 = 0x0002 | 0x0008 | 0x0020;
+const BUTTON_UP: u32 = 0x0004 | 0x0010 | 0x0040;
+const WHEEL: u32 = 0x0800 | 0x1000;
+
+/// Free mode: the user has a mouse and the agent has its arrow, but Windows has
+/// one pointer. The agent borrows it: what it sends ends with a move back to
+/// where the user's was, in the same SendInput call, so a click or a wheel step
+/// is over before the screen shows it. Only a drag keeps it until the button is
+/// up, and a bare `move`, which is there to point at something, until the next
+/// step or the end of the request.
+#[derive(Debug, Default)]
+pub struct Mouse {
+    /// Where the user's pointer was when the agent took it.
+    home: Option<[i32; 2]>,
+    /// A bare move left it here.
+    pointing: Option<[i32; 2]>,
+    /// The agent drags, and has last moved it here.
+    dragging: Option<[i32; 2]>,
+    down: bool,
+}
+
+impl Mouse {
+    /// `batch` as it is to be sent, with the pointer at `now`.
+    pub fn borrow(&mut self, batch: &[Record], now: [i32; 2], screen: VirtualScreen) -> Vec<Record> {
+        let mut out = batch.to_vec();
+        let (mut used, mut moved) = (false, None);
+        if !self.down && !self.left_alone(now) {
+            (self.home, self.pointing) = (None, None);
+        }
+        // How the user has moved their mouse during a drag counts for theirs.
+        if let (Some(home), Some(last)) = (&mut self.home, self.dragging.take()) {
+            for i in 0..2 {
+                let by = now[i] - last[i];
+                let (low, size) = (screen[i], screen[i + 2].max(1));
+                home[i] = (home[i] + if by.abs() > 1 { by } else { 0 }).clamp(low, low + size - 1);
+            }
+        }
+        for r in batch {
+            let Record::Mouse { dx, dy, flags, .. } = *r else {
+                continue;
+            };
+            if flags & BUTTON_DOWN != 0 {
+                self.down = true;
+            } else if flags & BUTTON_UP != 0 {
+                self.down = false;
+            }
+            used |= flags & (BUTTON_DOWN | BUTTON_UP | WHEEL) != 0;
+            if flags & MOUSEEVENTF_ABSOLUTE != 0 {
+                moved = Some([pixel(dx, screen[0], screen[2]), pixel(dy, screen[1], screen[3])]);
+            }
+        }
+        if used || moved.is_some() {
+            self.home.get_or_insert(now);
+        }
+        if self.down {
+            self.pointing = None;
+            self.dragging = moved.or(Some(now));
+        } else if used {
+            out.extend(self.give_back(screen));
+        } else if moved.is_some() {
+            self.pointing = moved;
+        }
+        out
+    }
+
+    pub fn drags(&self) -> bool {
+        self.down
+    }
+
+    /// The pointer is where a bare move left it: the user has not touched it since.
+    pub fn left_alone(&self, now: [i32; 2]) -> bool {
+        self.pointing
+            .is_some_and(|p| (0..2).all(|i| (p[i] - now[i]).abs() <= 1))
+    }
+
+    /// The move that gives the user's pointer back, if it was taken.
+    pub fn give_back(&mut self, screen: VirtualScreen) -> Option<Record> {
+        self.pointing = None;
+        let home = self.home.take()?;
+        Some(Record::Mouse {
+            dx: absolute(home[0] as f64, screen[0], screen[2]).ok()?,
+            dy: absolute(home[1] as f64, screen[1], screen[3]).ok()?,
+            data: 0,
+            flags: MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK,
+        })
+    }
+}
+
+/// The pixel an absolute coordinate stands for (see `absolute`).
+fn pixel(v: i32, origin: i32, size: i32) -> i32 {
+    origin + (v as i64 * size as i64 / 65536) as i32
 }
 
 /// Drive mode, pure. Plans every event's records first (an unknown key
@@ -742,6 +854,58 @@ mod tests {
     }
 
     #[test]
+    fn the_users_pointer_goes_back_with_what_the_agent_did() {
+        let screen = [-1920, 0, 4480, 1440];
+        let to = |x: i32, y: i32| Record::Mouse {
+            dx: absolute(x as f64, screen[0], screen[2]).unwrap(),
+            dy: absolute(y as f64, screen[1], screen[3]).unwrap(),
+            data: 0,
+            flags: 0xC001,
+        };
+        let does = |flags| Record::Mouse {
+            dx: 0,
+            dy: 0,
+            data: 0,
+            flags,
+        };
+        let (down, up, wheel) = (does(2), does(4), does(0x0800));
+        let key = Record::Key {
+            vk: 65,
+            scan: 0,
+            flags: 0,
+        };
+        let mut m = Mouse::default();
+        let click = [to(900, 700), down.clone(), up.clone()];
+        let sent = m.borrow(&click, [-300, 20], screen);
+        assert_eq!(
+            (&sent[..3], &sent[3..]),
+            (&click[..], &[to(-300, 20)][..]),
+            "one call, and back"
+        );
+        assert_eq!(m.borrow(&[to(5, 5), wheel], [8, 9], screen).last(), Some(&to(8, 9)));
+        assert_eq!(
+            m.borrow(&[key.clone()], [1, 1], screen),
+            [key],
+            "typing leaves it alone"
+        );
+        // A drag keeps it until the button is up, and the user's goes on from where it was.
+        assert_eq!(m.borrow(&[to(10, 10), down.clone()], [400, 400], screen).len(), 2);
+        assert_eq!(m.borrow(&[to(60, 10)], [33, 10], screen).len(), 1);
+        assert_eq!(m.borrow(&[up.clone()], [60, 15], screen), [up.clone(), to(423, 405)]);
+        // Pointing at something lasts until the next step...
+        assert_eq!(m.borrow(&[to(70, 80)], [5, 6], screen).len(), 1);
+        assert!(m.left_alone([70, 80]) && !m.left_alone([75, 80]));
+        assert_eq!(m.borrow(&click, [70, 80], screen).last(), Some(&to(5, 6)));
+        // ...or the end of the request, unless the user has moved it since.
+        m.borrow(&[to(70, 80)], [5, 6], screen);
+        assert_eq!(m.give_back(screen), Some(to(5, 6)));
+        assert_eq!(m.give_back(screen), None, "once");
+        m.borrow(&[to(70, 80)], [5, 6], screen);
+        assert_eq!(m.borrow(&click, [500, 500], screen).last(), Some(&to(500, 500)));
+        assert!(button_guard(&|vk| vk == 2, false).is_err() && button_guard(&|_| true, true).is_ok());
+    }
+
+    #[test]
     fn records_for_a_click_a_combo_text_and_scroll() {
         let screen = [0, 0, 1920, 1080];
         let ev = |e| vec![e];
@@ -799,6 +963,18 @@ mod tests {
             ]
         );
         assert!(records(&ev(PlannedEvent::Scroll { dx: 0, dy: 300 }), screen).is_err());
+        // Each step goes to its point: the pointer is the user's in between.
+        let steps = by_hand(&[
+            PlannedEvent::MouseMove { x: 3.0, y: 4.0 },
+            PlannedEvent::Scroll { dx: 0, dy: 200 },
+        ]);
+        assert_eq!(
+            steps[1..4][1..],
+            [
+                PlannedEvent::Sleep { ms: 12 },
+                PlannedEvent::MouseMove { x: 3.0, y: 4.0 }
+            ]
+        );
         // What the brain writes, in pixels down the page, as single steps of the wheel.
         let wheel = |dx, dy| {
             by_hand(&ev(PlannedEvent::Scroll { dx, dy }))
@@ -841,8 +1017,11 @@ mod tests {
             way.windows(2).all(|w| w[1] - w[0] > 24.0 && w[1] - w[0] < 26.0),
             "{way:?}"
         );
-        let click = [there(9.0), press, let_go];
+        let click = [there(9.0), press.clone(), let_go.clone()];
         assert_eq!(by_hand(&click), click, "a click does not wait for anything");
+        let twice = by_hand(&[&click[..], &click[1..]].concat());
+        assert_eq!(twice[..3], click, "a double click has a moment in between");
+        assert_eq!(twice[3..], [PlannedEvent::Sleep { ms: 60 }, there(9.0), press, let_go]);
         for (dx, dy) in [(i64::MAX, 0), (0, i64::MIN), (i64::MIN, i64::MIN), (i64::MAX / 100, 1)] {
             assert!(
                 records(&ev(PlannedEvent::Scroll { dx, dy }), screen).is_err(),

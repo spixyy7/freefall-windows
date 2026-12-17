@@ -3,7 +3,7 @@
 
 use std::time::{Duration, Instant};
 
-use freefall_client_core::backend::{AxAction, Focus, Input};
+use freefall_client_core::backend::{AxAction, Focus, Input, Show};
 use freefall_client_core::fakes::{self, FakeHandles};
 use freefall_client_core::lines::same_keys;
 use freefall_client_core::media;
@@ -621,11 +621,16 @@ fn session_create_carries_the_platform() {
 }
 
 fn drive_session() -> (Client<MemTransport>, Brain, FakeHandles) {
+    driving(false)
+}
+
+fn driving(free: bool) -> (Client<MemTransport>, Brain, FakeHandles) {
     let (client_end, brain_end) = mem_pair();
     let (backends, handles) = fakes::backends(None);
     let mut cfg = ClientConfig::new("freefall-test/0.1");
     cfg.mode = Mode::Drive;
     cfg.drive_consent = true;
+    (cfg.whole, cfg.free) = (free, free);
     let mut brain = Brain(brain_end);
     brain.say("session.created", json!({"session": "s_1", "brain": "freefall/0.2"}));
     let mut c = Client::new(cfg, client_end, backends);
@@ -671,11 +676,19 @@ fn free_mode_lists_the_controls_of_whatever_is_in_front() {
     let press = json!([{"cmd_id": "c_1", "line": "press #1", "mode": "drive", "frame_seq": 2,
         "element": {"table": seen["table"], "n": 1}}, cmd("c_2", "click 900 700")]);
     let results = command(&mut brain, &mut c, press);
-    assert_eq!((&results[0]["ok"], &results[1]["ok"]), (&json!(true), &json!(true)), "{results:?}");
+    assert_eq!(
+        (&results[0]["ok"], &results[1]["ok"]),
+        (&json!(true), &json!(true)),
+        "{results:?}"
+    );
     assert_eq!(handles.acted.borrow()[0], ("Save".to_string(), AxAction::Press));
     assert!(handles.posted.borrow().iter().all(|(m, _)| *m == Mode::Drive));
     // The shortcuts of the program that runs it are not its to press, held keys included.
-    for (lines, ok) in [(&["press ctrl+t"][..], false), (&["hold control", "press t"], false), (&["press ctrl+shift+t"], true)] {
+    for (lines, ok) in [
+        (&["press ctrl+t"][..], false),
+        (&["hold control", "press t"], false),
+        (&["press ctrl+shift+t"], true),
+    ] {
         let cmds: Vec<Value> = lines.iter().map(|l| cmd("c_3", l)).collect();
         let results = command(&mut brain, &mut c, json!(cmds));
         assert_eq!(results.last().unwrap()["ok"], json!(ok), "{lines:?} {results:?}");
@@ -683,12 +696,24 @@ fn free_mode_lists_the_controls_of_whatever_is_in_front() {
     }
     // What has the keyboard goes with each picture, named for the app in front only.
     let focus = |pid, role: &str, title: &str, secure| {
-        Some(Focus { pid, role: role.into(), title: title.into(), context: None, secure })
+        Some(Focus {
+            pid,
+            role: role.into(),
+            title: title.into(),
+            context: None,
+            secure,
+        })
     };
     *handles.focus.borrow_mut() = focus(APP.pid, "button", "Send", false);
     let state = table(&mut c, &mut brain)["state"].clone();
-    assert_eq!(state["ax_focus"], json!({"role": "button", "title": "Send", "after_cmd": "c_3"}));
-    assert_eq!((&state["frontmost_app"], &state["drive_consent"]), (&json!("FixtureApp"), &json!(true)));
+    assert_eq!(
+        state["ax_focus"],
+        json!({"role": "button", "title": "Send", "after_cmd": "c_3"})
+    );
+    assert_eq!(
+        (&state["frontmost_app"], &state["drive_consent"]),
+        (&json!("FixtureApp"), &json!(true))
+    );
     *handles.focus.borrow_mut() = focus(APP.pid + 1, "button", "Kept", false);
     assert!(table(&mut c, &mut brain)["state"].get("ax_focus").is_none());
     // Nothing is typed, pasted or confirmed in a password field; moving on is fine.
@@ -704,13 +729,20 @@ fn free_mode_lists_the_controls_of_whatever_is_in_front() {
     ] {
         let results = command(&mut brain, &mut c, json!([cmd("c_4", line)]));
         assert_eq!(results[0]["ok"], json!(ok), "{line} {results:?}");
-        assert!(ok || results[0]["error"].as_str().unwrap().starts_with("password_field"), "{results:?}");
+        assert!(
+            ok || results[0]["error"].as_str().unwrap().starts_with("password_field"),
+            "{results:?}"
+        );
     }
     *handles.focus.borrow_mut() = None;
     // Another app comes to the front, then none. No frame guard ends the session.
     let other = TargetBinding { pid: 7, start_time: 9 };
     *handles.front.borrow_mut() = Some((other, "Other".into()));
-    assert_eq!(table(&mut c, &mut brain)["elements"], json!([]), "what is not its own is never listed");
+    assert_eq!(
+        table(&mut c, &mut brain)["elements"],
+        json!([]),
+        "what is not its own is never listed"
+    );
     assert_eq!(handles.ax_reads.borrow().last(), Some(&other));
     *handles.front.borrow_mut() = None;
     table(&mut c, &mut brain);
@@ -993,6 +1025,74 @@ fn a_wait_holds_back_later_commands_and_the_session_stays_responsive() {
         "{took:?}"
     );
     assert_eq!(ids(brain.expect("computer.command.results")), ["c2", "c3", "c4"]);
+}
+
+#[test]
+fn the_user_is_shown_where_before_it_happens_and_can_still_stop_it() {
+    let (mut c, mut brain, h) = drive_session();
+    *h.show_takes.borrow_mut() = Duration::from_millis(80);
+    let batch = json!({"cmds": [cmd("c1", "click 10 10"), cmd("c2", "press a")]});
+    brain.say("computer.commands", batch.clone());
+    let start = Instant::now();
+    c.pump(T).unwrap();
+    let shown = h.shown.borrow().clone();
+    assert!(matches!(shown[..], [Show::At(_)]), "{shown:?}");
+    assert!(
+        h.posted.borrow().is_empty(),
+        "nothing is pressed while the arrow is on its way"
+    );
+    while c.results.len() < 2 {
+        c.pump(Duration::from_secs(5)).unwrap();
+    }
+    let took = start.elapsed();
+    assert!(
+        took >= Duration::from_millis(80) && took < Duration::from_secs(2),
+        "{took:?}"
+    );
+    assert_eq!(h.shown.borrow().len(), 1, "once for each place, and a key has none");
+    let Show::At([x, y]) = shown[0] else { unreachable!() };
+    assert!(matches!(h.posted.borrow()[0].1, PlannedEvent::MouseMove { x: a, y: b } if (a, b) == (x, y)));
+
+    // The user moves first while the arrow flies: nothing is pressed.
+    h.posted.borrow_mut().clear();
+    brain.say("computer.commands", json!({"cmds": [cmd("c3", "click 20 20")]}));
+    c.pump(T).unwrap();
+    assert_eq!(c.on_user_event(CLICK).unwrap(), Decision::Interrupt);
+    std::thread::sleep(Duration::from_millis(90));
+    c.pump(T).unwrap();
+    assert!(h.posted.borrow().is_empty());
+}
+
+#[test]
+fn in_free_mode_the_user_may_move_their_mouse_while_the_agent_works() {
+    let moves = |c: &mut Client<MemTransport>| {
+        let mut all = (0..5).map(|i| {
+            let kind = UserEventKind::MouseMove;
+            let t = 1.0 + i as f64 / 100.0;
+            c.on_user_event(UserEvent { kind, tag: 0, t }).unwrap()
+        });
+        all.find(|d| *d != Decision::Ignore).unwrap_or(Decision::Ignore)
+    };
+    for (free, first, then) in [
+        (false, "wait 60", Decision::Interrupt),
+        (true, "wait 60", Decision::Ignore),
+        (true, "hold mouse left", Decision::Interrupt),
+    ] {
+        let (mut c, mut brain, _h) = driving(free);
+        brain.say(
+            "computer.commands",
+            json!({"cmds": [cmd("c1", first), cmd("c2", "wait 60")]}),
+        );
+        c.pump(T).unwrap();
+        assert_eq!(moves(&mut c), then, "{free} {first}");
+        if then == Decision::Ignore {
+            assert_eq!(
+                c.on_user_event(CLICK).unwrap(),
+                Decision::Interrupt,
+                "a click still counts"
+            );
+        }
+    }
 }
 
 #[test]

@@ -4,7 +4,7 @@
 //! freefall-windows --fake [--brain ws://127.0.0.1:8765/v1/session] [--text "..."]
 //!                  [--mode dry-run|background|drive] [--private NAME] [--seconds N]
 //!                  [--stay [--ask]] [--whole [--never "A|B"] [--only "A|B"]]
-//!                  [--no-frame]
+//!                  [--no-frame] [--arrow RRGGBB]
 //!                  [--free --whole --stay --ask [--never ..] [--only ..] [--hands-off "A|B"]
 //!                  [--reserved "Control+T|.."]]
 //! ```
@@ -20,7 +20,7 @@
 use std::sync::mpsc::{Receiver, TryRecvError, channel};
 use std::time::{Duration, Instant};
 
-use crate::backend::Backends;
+use crate::backend::{Backends, Show};
 use crate::fakes;
 use crate::privacy::{CaptureScope, TargetBinding, Veil, private_display};
 use crate::protocol::{BrainEvent, DEFAULT_BRAIN_URL, Mode};
@@ -53,10 +53,26 @@ pub struct Args {
     /// The frame Windows draws around what is being captured. Off only for a
     /// program that shows in its own way that the screen is shared.
     pub frame: bool,
+    /// Show the user where the agent acts, with an arrow of this colour.
+    pub arrow: Option<[u8; 3]>,
+}
+
+/// `RRGGBB`, with or without a `#` before it.
+fn color(hex: &str) -> Option<[u8; 3]> {
+    let hex = hex.strip_prefix('#').unwrap_or(hex);
+    if hex.len() != 6 || !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return None;
+    }
+    let [_, r, g, b] = u32::from_str_radix(hex, 16).ok()?.to_be_bytes();
+    Some([r, g, b])
 }
 
 fn names(list: &str) -> Vec<String> {
-    list.split('|').map(str::trim).filter(|n| !n.is_empty()).map(str::to_string).collect()
+    list.split('|')
+        .map(str::trim)
+        .filter(|n| !n.is_empty())
+        .map(str::to_string)
+        .collect()
 }
 
 pub fn parse_args(args: &[String]) -> Result<Args, String> {
@@ -73,6 +89,7 @@ pub fn parse_args(args: &[String]) -> Result<Args, String> {
         free: false,
         reserved: Vec::new(),
         frame: true,
+        arrow: None,
     };
     let mut veil = Veil::default();
     let mut it = args.iter();
@@ -89,11 +106,15 @@ pub fn parse_args(args: &[String]) -> Result<Args, String> {
             "--ask" => a.ask = true,
             "--whole" => a.whole = Some(Veil::default()),
             "--no-frame" => a.frame = false,
+            "--arrow" => a.arrow = Some(color(&value()?).ok_or("--arrow needs a colour, for example FF7246")?),
             "--never" => veil.never = names(&value()?),
             "--only" => veil.only = Some(names(&value()?)),
             "--free" => a.free = true,
             "--reserved" => {
-                a.reserved = names(&value()?).iter().map(|c| crate::lines::same_keys(c.split('+'))).collect()
+                a.reserved = names(&value()?)
+                    .iter()
+                    .map(|c| crate::lines::same_keys(c.split('+')))
+                    .collect()
             }
             "--hands-off" => veil.hands_off = names(&value()?),
             "--help" | "-h" => return Err(USAGE.into()),
@@ -141,7 +162,7 @@ pub fn parse_args(args: &[String]) -> Result<Args, String> {
     Ok(a)
 }
 
-pub const USAGE: &str = "usage: --fake [--brain URL] [--text TEXT] [--mode dry-run|background|guide] [--private NAME] [--seconds N] [--stay [--ask]] [--whole [--never \"A|B\"] [--only \"A|B\"]] [--no-frame] [--free --whole --stay --ask [--hands-off \"A|B\"] [--reserved \"Control+T\"]]";
+pub const USAGE: &str = "usage: --fake [--brain URL] [--text TEXT] [--mode dry-run|background|guide] [--private NAME] [--seconds N] [--stay [--ask]] [--whole [--never \"A|B\"] [--only \"A|B\"]] [--no-frame] [--arrow RRGGBB] [--free --whole --stay --ask [--hands-off \"A|B\"] [--reserved \"Control+T\"]]";
 
 /// The fake app instance `--private` binds to in fake runs.
 pub const FAKE_TARGET: TargetBinding = TargetBinding {
@@ -325,7 +346,7 @@ fn refresh(free: bool) -> Duration {
 fn stay_connected<T: Transport>(
     c: &mut Client<T>,
     output: &mut impl FnMut(String),
-    answers: Option<Receiver<(String, bool)>>,
+    answers: Option<Receiver<Word>>,
     refresh: Duration,
 ) -> Result<(), String> {
     let mut last_frame = Instant::now();
@@ -337,7 +358,8 @@ fn stay_connected<T: Transport>(
         if let Some(answers) = &answers {
             loop {
                 match answers.try_recv() {
-                    Ok((id, yes)) => c.answer_confirm(&id, yes)?,
+                    Ok(Word::Answer(id, yes)) => c.answer_confirm(&id, yes)?,
+                    Ok(Word::Show(what)) => c.show(what),
                     Err(TryRecvError::Empty) => break,
                     // The program that asks is gone, and with it the user's
                     // window on all this.
@@ -364,15 +386,25 @@ fn stay_connected<T: Transport>(
     }
 }
 
-/// `yes ID` and `no ID` lines from the program that started the client.
+/// What the program that started the client says on stdin.
+#[derive(Debug, PartialEq)]
+enum Word {
+    /// `yes ID` or `no ID`.
+    Answer(String, bool),
+    /// For the arrow: `busy` when a request begins, `done` when the agent has
+    /// answered it, `rest` when it ended in another way.
+    Show(Show),
+}
+
+/// The lines from the program that started the client.
 /// Anything else is ignored; the channel closes with stdin.
-fn answers_on_stdin() -> Receiver<(String, bool)> {
+fn answers_on_stdin() -> Receiver<Word> {
     let (tx, rx) = channel();
     std::thread::spawn(move || {
         for line in std::io::stdin().lines() {
             let Ok(line) = line else { break };
-            if let Some(answer) = parse_answer(&line)
-                && tx.send(answer).is_err()
+            if let Some(word) = parse_word(&line)
+                && tx.send(word).is_err()
             {
                 break;
             }
@@ -381,11 +413,17 @@ fn answers_on_stdin() -> Receiver<(String, bool)> {
     rx
 }
 
-fn parse_answer(line: &str) -> Option<(String, bool)> {
+fn parse_word(line: &str) -> Option<Word> {
+    match line.trim() {
+        "busy" => return Some(Word::Show(Show::Busy)),
+        "done" => return Some(Word::Show(Show::Rest { done: true })),
+        "rest" => return Some(Word::Show(Show::Rest { done: false })),
+        _ => {}
+    }
     let (word, id) = line.trim().split_once(' ')?;
     match word {
-        "yes" => Some((id.trim().to_string(), true)),
-        "no" => Some((id.trim().to_string(), false)),
+        "yes" => Some(Word::Answer(id.trim().to_string(), true)),
+        "no" => Some(Word::Answer(id.trim().to_string(), false)),
         _ => None,
     }
 }
@@ -484,11 +522,17 @@ mod tests {
     #[test]
     fn free_is_the_only_way_to_drive_and_needs_somebody_to_ask() {
         let free = ["--free", "--whole", "--stay", "--ask"];
-        let a = parse_args(&s(&[&free[..], &["--never", "KeePass", "--hands-off", "SpaleVoice"]].concat())).unwrap();
+        let a = parse_args(&s(
+            &[&free[..], &["--never", "KeePass", "--hands-off", "SpaleVoice"]].concat()
+        ))
+        .unwrap();
         assert!(a.free && a.mode == Mode::Drive);
         let veil = a.whole.unwrap();
         assert!(veil.hides(Some("keepass.exe")) && veil.bars(Some("keepass.exe")));
-        assert!(!veil.hides(Some("SpaleVoice.exe")) && veil.bars(Some("SpaleVoice.exe")), "seen, not touched");
+        assert!(
+            !veil.hides(Some("SpaleVoice.exe")) && veil.bars(Some("SpaleVoice.exe")),
+            "seen, not touched"
+        );
         assert!(!veil.bars(Some("chrome.exe")) && veil.bars(None));
         for i in 1..free.len() {
             let mut without = free.to_vec();
@@ -592,7 +636,10 @@ mod tests {
             }
         }));
         let mut lines = Vec::new();
-        assert_eq!(stay_connected(&mut c, &mut |l| lines.push(l), None, refresh(false)), Ok(()));
+        assert_eq!(
+            stay_connected(&mut c, &mut |l| lines.push(l), None, refresh(false)),
+            Ok(())
+        );
         assert!(c.stopped());
         assert!(
             lines[0].starts_with("c_1 ok=true") && lines[1].starts_with("c_2 ok=true"),
@@ -628,30 +675,56 @@ mod tests {
         assert!(!a.ask && parse_args(&s(&["--stay", "--ask"])).unwrap().ask);
         assert!(parse_args(&s(&["--ask"])).is_err(), "nobody to answer");
         assert!(a.frame && !parse_args(&s(&["--no-frame"])).unwrap().frame);
+        assert!(a.arrow.is_none(), "no arrow unless the program asks for one");
+        for hex in ["FF7246", "#ff7246"] {
+            assert_eq!(parse_args(&s(&["--arrow", hex])).unwrap().arrow, Some([255, 114, 70]));
+        }
+        for hex in ["red", "FF724", "+F7246", "FF72466"] {
+            assert!(parse_args(&s(&["--arrow", hex])).is_err(), "{hex}");
+        }
     }
 
     #[test]
     fn only_a_clear_yes_is_a_yes() {
-        assert_eq!(parse_answer("yes k1"), Some(("k1".into(), true)));
-        assert_eq!(parse_answer(" no k1 \r"), Some(("k1".into(), false)));
+        assert_eq!(parse_word("yes k1"), Some(Word::Answer("k1".into(), true)));
+        assert_eq!(parse_word(" no k1 \r"), Some(Word::Answer("k1".into(), false)));
+        assert_eq!(parse_word("busy\r"), Some(Word::Show(Show::Busy)));
+        assert_eq!(parse_word("done"), Some(Word::Show(Show::Rest { done: true })));
+        assert_eq!(parse_word("rest"), Some(Word::Show(Show::Rest { done: false })));
         for line in ["", "yes", "Yes k1", "k1 yes", "ok k1"] {
-            assert_eq!(parse_answer(line), None, "{line:?}");
+            assert_eq!(parse_word(line), None, "{line:?}");
         }
     }
 
     #[test]
     fn the_whole_screen_goes_with_an_app_and_a_list_of_what_stays_hidden() {
-        let a = parse_args(&s(&["--private", "Excel", "--whole", "--never", "KeePass|Signal.exe", "--only", "Excel| "])).unwrap();
+        let a = parse_args(&s(&[
+            "--private",
+            "Excel",
+            "--whole",
+            "--never",
+            "KeePass|Signal.exe",
+            "--only",
+            "Excel| ",
+        ]))
+        .unwrap();
         let veil = a.whole.unwrap();
         assert_eq!(veil.only, Some(vec!["Excel".to_string()]));
-        for (program, hidden) in [(Some("keepass.exe"), true), (Some("signal"), true), (Some("EXCEL.EXE"), false)] {
+        for (program, hidden) in [
+            (Some("keepass.exe"), true),
+            (Some("signal"), true),
+            (Some("EXCEL.EXE"), false),
+        ] {
             assert_eq!(veil.hides(program), hidden, "{program:?}");
         }
         assert!(veil.hides(Some("chrome.exe")), "not one of the listed ones");
         assert!(veil.hides(None), "a program nobody can name");
         assert!(!Veil::default().hides(Some("chrome.exe")));
         assert!(parse_args(&s(&["--whole"])).is_err(), "no app to act in");
-        assert!(parse_args(&s(&["--private", "Excel", "--never", "KeePass"])).is_err(), "would hide nothing");
+        assert!(
+            parse_args(&s(&["--private", "Excel", "--never", "KeePass"])).is_err(),
+            "would hide nothing"
+        );
     }
 
     #[test]
@@ -665,13 +738,19 @@ mod tests {
         let mut cfg = ClientConfig::new("test");
         cfg.confirm = ConfirmPolicy::Ask;
         let mut c = Client::new(cfg, transport, backends);
-        let asked = json!({"confirm_id": "k1", "cmd_id": "c1", "summary": "press #1\n(button \"Send\")", "countdown_s": 60});
-        brain.send_text(encode(ev::CONFIRM_REQUEST, Some("s_1"), 0.0, 1, &asked)).unwrap();
+        let asked =
+            json!({"confirm_id": "k1", "cmd_id": "c1", "summary": "press #1\n(button \"Send\")", "countdown_s": 60});
+        brain
+            .send_text(encode(ev::CONFIRM_REQUEST, Some("s_1"), 0.0, 1, &asked))
+            .unwrap();
         c.pump(Duration::from_secs(1)).unwrap();
         let (tx, rx) = channel();
         drop(tx); // the program that asks has gone
         let mut lines = Vec::new();
-        assert_eq!(stay_connected(&mut c, &mut |l| lines.push(l), Some(rx), refresh(false)), Ok(()));
+        assert_eq!(
+            stay_connected(&mut c, &mut |l| lines.push(l), Some(rx), refresh(false)),
+            Ok(())
+        );
         assert_eq!(lines, ["ask k1 press #1 (button \"Send\")"]);
         assert_eq!(
             parse_args(&s(&["--mode", "background", "--private", "FixtureApp"]))

@@ -17,6 +17,7 @@ mode needs `--private APP`: it only acts on the bound app, and a full-screen
 session binds none. The client prints what it shares before the first
 frame, and Windows draws its yellow capture border around it while the run
 lasts; `--no-frame` leaves that border out where Windows allows it (Windows 11).
+`--arrow RRGGBB` shows the user where the agent acts, with an arrow of that colour.
 `--private WindowsTerminal` is refused: its tabs can hold other
 programs, so the agent could see or type into the wrong one. Start a shell in
 a console window of its own (`conhost.exe powershell`) and name the shell.

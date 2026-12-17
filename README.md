@@ -2,15 +2,28 @@
 
 A Windows-first fork of [Freefall](https://github.com/walidboulanouar/freefall), the open-source voice and screen agent by [Walid Boulanouar](https://github.com/walidboulanouar) and its contributors. The original is made for macOS first; this one carries what we needed to use it every day on Windows. It is not affiliated with the original project. The original README follows [below](#the-original-readme).
 
-It is the program behind **AI control** in [SpaleVoice](https://github.com/spixyy7/spalevoice), which brings it along: install SpaleVoice and there is nothing to set up here.
+## The easy way: SpaleVoice
+
+I also make [**SpaleVoice**](https://github.com/spixyy7/spalevoice), and it is what I recommend if you just want to use this. It is a free, open-source Windows app with Freefall already inside:
+
+- **One installer.** No Python and no terminal. You bring only the AI: Claude Code or Codex signed in on your computer, or an API key.
+- **You talk, it does it.** Press a shortcut or keep it listening, and say "go to the next video", "open the calculator" or "turn it down". It hears you while music plays.
+- **You see what happens.** A pill at the top of the screen says what the AI is doing and asks before risky steps; you answer with a click or out loud. An arrow in your colour shows where it presses.
+- **Everything is a switch.** Which AI, which apps, the whole screen or one app, and what it may do, on one settings page in English, Serbian or Chinese.
+- **Dictation too.** The same app types what you say into any field, with a cloud model, your own server or a model on your computer.
+
+**[Download SpaleVoice](https://github.com/spixyy7/spalevoice/releases/latest)**
+
+This repository is for those who want the engine on its own: to run it from a terminal, to build it into another program, or to read how it works.
 
 ## What this fork adds
 
 - **`freefall talk`**: another program passes on what the user said, and Freefall does it. JSON lines in, JSON lines out. The interface is described at the top of [`src/freefall/talk.py`](src/freefall/talk.py).
 - **Your own plan or a key**: Claude through the Claude Code you are signed in to, ChatGPT through the Codex CLI you are signed in to, or an API key for Anthropic, OpenAI, Google, OpenRouter, Vercel or your own server. Freefall never sees a sign-in.
-- **The whole screen, if you allow it**: with `"free": true` it works with the real mouse and keyboard wherever you let it. Without it, it stays in one app, in the background.
+- **The whole screen, if you allow it**: with `"free": true` it works wherever you let it, as you do. You keep your own mouse, and both of you work at the same time: in a browser, and in programs built on one (Discord, Spotify, VS Code), the AI does not touch your pointer at all. Elsewhere Windows has only one, so the AI takes it for the few milliseconds of a click and puts it back; a drag there needs it for a third of a second. Without `free`, it stays in one app, in the background.
 - **Limits held by Freefall, not by the AI**: pictures, pressing, typing, keys and scrolling on or off; sending, deleting, paying and other risky steps on `always`, `ask` or `never`. Password fields and sign-ins are refused in every case. A risky step is recognised by what a control is called, so a badly named one can slip past: start with something small and stay at the computer.
 - **Scrolling and swiping that work on Windows**: a scroll is turned into wheel steps, a drag into a movement that pages follow.
+- **The arrow**, as on macOS: with `"arrow": "#FF7246"` (any colour) it flies to where the AI is about to act, a moment before it does, and gets a check mark when the request is done. Clicks go through it and no capture shows it.
 - **Sound volume**: the AI can turn it up, down or off, which no window has a button for.
 - **`freefall-claude`**: opens Claude Code with exactly one app of yours to look at and use. See [`scripts/freefall-claude.ps1`](scripts/freefall-claude.ps1).
 

@@ -1,6 +1,7 @@
 //! The real Windows backends. Compiled on Windows only; every decision they
 //! make lives in the OS-neutral modules next to this one, tested on any OS.
 
+pub mod arrow;
 pub mod ax;
 pub mod capture;
 pub mod input;
@@ -40,18 +41,20 @@ pub fn find_target(name: &str) -> Result<TargetBinding, String> {
 /// bound instance in Private mode; None for full screen.
 /// `veil`: the whole display is shared, without the programs it hides.
 /// `free`: input goes wherever the veil does not bar it.
+/// `arrow`: the colour of the arrow that shows the user where the agent acts.
 pub fn backends(
     target: Option<TargetBinding>,
     background: bool,
     veil: Option<Veil>,
     free: bool,
     frame: bool,
+    arrow: Option<[u8; 3]>,
 ) -> Result<Backends, String> {
     let open = veil.clone().filter(|_| free);
     Ok(Backends {
         capture: Box::new(capture::WinCapture::new(target, veil, frame)?),
         ax: Box::new(ax::WinAx::new(background)?),
-        input: Box::new(input::WinInput::new(open)),
+        input: Box::new(input::WinInput::new(open, arrow.and_then(arrow::Arrow::start))),
         probe: Box::new(probe::WinProbe),
     })
 }

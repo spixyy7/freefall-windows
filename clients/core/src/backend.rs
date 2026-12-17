@@ -1,6 +1,8 @@
 //! The OS seams. Each client implements these for its platform; `fakes`
 //! implements them for tests on any OS.
 
+use std::time::Duration;
+
 use crate::plan::PlannedEvent;
 use crate::privacy::{AxNode, CapturePlan, ProcessProbe, TargetBinding, WindowInfo};
 use crate::protocol::{AxElement, DisplayInfo, Mode};
@@ -73,7 +75,23 @@ pub trait Accessibility {
     fn act(&mut self, target: TargetBinding, element: &AxElement, action: &AxAction) -> Result<&'static str, String>;
 }
 
+/// What the user is shown of the agent's work, where a client can show it.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum Show {
+    /// It began to work on a request.
+    Busy,
+    /// It acts at this point next, in global points.
+    At([f64; 2]),
+    /// The request is over: done, or stopped and failed.
+    Rest { done: bool },
+}
+
 pub trait Input {
+    /// Show the user what the agent does. Answers how long that takes: an
+    /// action waits until what shows it has arrived.
+    fn show(&mut self, _what: Show) -> Duration {
+        Duration::ZERO
+    }
     /// Free mode: where the mouse is, in global points.
     fn pointer(&self) -> Option<[f64; 2]> {
         None

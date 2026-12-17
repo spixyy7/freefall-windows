@@ -5,8 +5,9 @@
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::rc::Rc;
+use std::time::Duration;
 
-use crate::backend::{Accessibility, AxAction, Backends, Capture, Focus, Frame, Input};
+use crate::backend::{Accessibility, AxAction, Backends, Capture, Focus, Frame, Input, Show};
 use crate::plan::{Held, PlannedEvent};
 use crate::privacy::{AxNode, CapturePlan, ProcessProbe, TargetBinding, WindowInfo};
 use crate::protocol::{AxElement, DisplayInfo, Mode};
@@ -118,9 +119,16 @@ pub struct FakeInput {
     /// Every release, with what it let go of.
     pub released: Rc<RefCell<Vec<Vec<String>>>>,
     pub fail_after: Rc<RefCell<Option<usize>>>,
+    /// What the user was shown, and how long each took to arrive.
+    pub shown: Rc<RefCell<Vec<Show>>>,
+    pub show_takes: Rc<RefCell<Duration>>,
 }
 
 impl Input for FakeInput {
+    fn show(&mut self, what: Show) -> Duration {
+        self.shown.borrow_mut().push(what);
+        *self.show_takes.borrow()
+    }
     fn name(&self) -> &'static str {
         "fake"
     }
@@ -196,6 +204,8 @@ pub struct FakeHandles {
     pub held: Rc<RefCell<Held>>,
     pub released: Rc<RefCell<Vec<Vec<String>>>>,
     pub fail_after: Rc<RefCell<Option<usize>>>,
+    pub shown: Rc<RefCell<Vec<Show>>>,
+    pub show_takes: Rc<RefCell<Duration>>,
     pub alive: Rc<RefCell<HashMap<u32, u64>>>,
 }
 
@@ -226,6 +236,8 @@ pub fn backends(target: Option<TargetBinding>) -> (Backends, FakeHandles) {
         held: input.held.clone(),
         released: input.released.clone(),
         fail_after: input.fail_after.clone(),
+        shown: input.shown.clone(),
+        show_takes: input.show_takes.clone(),
         alive: probe.alive.clone(),
     };
     (

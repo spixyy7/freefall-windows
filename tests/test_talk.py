@@ -434,6 +434,55 @@ def test_an_ai_that_only_plans_keeps_notes_in_its_last_words(said):
     asyncio.run(go())
 
 
+def test_the_arrow_comes_with_a_request_and_a_check_mark_only_for_an_answer(monkeypatch, said):
+    class Client:
+        returncode = None
+
+        class stdin:  # noqa: N801
+            wrote = b""
+
+            @classmethod
+            def write(cls, b):
+                cls.wrote += b
+
+    def session(arrow):
+        t = talk.Talk({"app": "Mail", "arrow": arrow})
+        t.hands, t.mind, t.client = Hands(), Mind(), Client()
+        t.mind.slow.add("wait")
+        Client.stdin.wrote = b""
+        return t
+
+    drive(session("#4C8DFF"), {"do": "ask", "text": "press it"})
+    assert Client.stdin.wrote == b"busy\ndone\n"
+    drive(session("#4C8DFF"), {"do": "ask", "text": "wait"}, {"do": "stop"})
+    assert Client.stdin.wrote == b"busy\nrest\n", "stopped is not done"
+    for none in (None, "", "blue", "#4C8DF", "#4C8DFF --never x", 5):
+        t = session(none)
+        drive(t, {"do": "ask", "text": "press it"})
+        assert not t.arrow and Client.stdin.wrote == b"", none
+
+    async def argv_of(arrow):
+        t, argv = session(arrow), []
+
+        async def part(*a, **kw):
+            argv.extend(a)
+            raise RuntimeError("enough")
+
+        t.part, t.port = part, 1
+        monkeypatch.setattr(talk, "client_exe", lambda: "client.exe")
+        with pytest.raises(RuntimeError, match="enough"):
+            await t.start_client()
+        return argv
+
+    t = session(None)
+    t.free = True
+    drive(t, {"do": "ask", "text": "press it"})
+    assert Client.stdin.wrote == b"busy\ndone\n", "the mouse goes back to the user when it is over"
+    argv = asyncio.run(argv_of("#4C8DFF"))
+    assert argv[argv.index("--arrow") + 1] == "#4C8DFF"
+    assert "--arrow" not in asyncio.run(argv_of(None))
+
+
 def test_the_whole_screen_is_one_session_whatever_is_in_front(monkeypatch, said):
     setup = {"app": "", "switch": True, "whole": True, "free": True, "hands_off": ["SpaleVoice"], "never": ["KeePass"]}
     setup["reserved"] = ["Control+T"]
