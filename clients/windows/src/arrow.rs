@@ -1,8 +1,9 @@
 //! The arrow that shows where the agent acts: the Drop of the macOS app
 //! (`app/Sources/FreefallClient/UI`: Flight, BuddyViews, Theme), with its
-//! shape, colours, arc, trail and ripple. It waits at the user's pointer while
-//! the agent thinks, flies to the place of the next action before that action
-//! happens, and stays there. Everything here is arithmetic on times and
+//! shape, colours, arc, trail and ripple. It flies to the place of the next
+//! action before that action happens, and stays there while the agent thinks,
+//! also into the next request. Unlike the macOS one it never goes along with
+//! the user's pointer: that is another mouse, and it is theirs. Everything here is arithmetic on times and
 //! points, and a small painter into a buffer; the window is `win/arrow.rs`.
 
 use freefall_client_core::plan::PlannedEvent;
@@ -14,7 +15,7 @@ pub type Point = [f64; 2];
 const TIP: f64 = 3.0;
 const MIDDLE: f64 = 16.0;
 const RADIUS: f64 = 9.0;
-/// From the pointer to where the tip waits.
+/// From the user's pointer to where the arrow comes up the first time.
 const REST: Point = [24.0, 20.0];
 /// What the glow needs around the box.
 const GLOW: f64 = 24.0;
@@ -215,13 +216,13 @@ pub struct Stage {
     /// There is an arrow on the screen since then.
     since: Option<f64>,
     busy: bool,
-    /// It has gone to an action of this request, so it no longer waits at the pointer.
+    /// It has gone to an action of this request.
     parked: bool,
+    /// Where it was when the request before this one was over.
+    place: Option<Point>,
     flight: Option<Flight>,
     drag: Option<(Vec<(f64, Point)>, f64)>,
     ripple: Option<(Point, f64)>,
-    speed: Point,
-    last: f64,
     acted: f64,
     /// When the request was over, and whether it ends with a check mark.
     rested: Option<f64>,
@@ -233,10 +234,8 @@ pub struct Stage {
 impl Stage {
     fn appear(&mut self, pointer: Point, scale: f64, now: f64) {
         if self.since.is_none() {
-            self.tip = [0, 1].map(|i| pointer[i] + REST[i] * scale);
+            self.tip = self.place.unwrap_or([0, 1].map(|i| pointer[i] + REST[i] * scale));
             self.since = Some(now);
-            self.speed = [0.0; 2];
-            self.last = now;
         }
         self.rested = None;
     }
@@ -293,16 +292,19 @@ impl Stage {
         self.since.is_some()
     }
 
-    /// The picture for this moment, with the user's pointer where it is. None
-    /// when there is nothing to show.
-    pub fn at(&mut self, pointer: Point, scale: f64, now: f64) -> Option<Scene> {
+    /// Where its tip is.
+    pub fn tip(&self) -> Point {
+        self.tip
+    }
+
+    /// The picture for this moment. None when there is nothing to show.
+    pub fn at(&mut self, scale: f64, now: f64) -> Option<Scene> {
         let since = self.since?;
-        let dt = (now - self.last).clamp(0.0, 0.05);
-        self.last = now;
         let gone = self.rested.map(|t| now - t - if self.done { DONE_S } else { 0.0 });
         if gone.is_some_and(|t| t >= FADE_OUT_S) {
             *self = Stage {
                 still: self.still,
+                place: Some(self.tip),
                 ..Stage::default()
             };
             return None;
@@ -338,17 +340,6 @@ impl Stage {
                 s.trail.clear();
                 self.ripple = Some((f.to, now));
                 self.flight = None;
-            }
-        } else if !self.parked && self.rested.is_none() {
-            let home = [0, 1].map(|i| pointer[i] + REST[i] * scale);
-            if self.still {
-                self.tip = home;
-            } else {
-                let (k, damp) = (120.0, 2.0 * 120f64.sqrt() * 0.72);
-                for (i, home) in home.into_iter().enumerate() {
-                    self.speed[i] += (k * (home - self.tip[i]) - damp * self.speed[i]) * dt;
-                    self.tip[i] += self.speed[i] * dt;
-                }
             }
         }
         if let Some((at, t)) = self.ripple {
@@ -590,39 +581,48 @@ mod tests {
     }
 
     #[test]
-    fn it_waits_at_the_pointer_goes_first_and_the_action_follows() {
+    fn it_goes_first_and_the_action_follows() {
         let mut s = Stage::default();
-        assert!(s.at(MOUSE, 1.0, 0.0).is_none(), "nothing before a request");
+        assert!(s.at(1.0, 0.0).is_none(), "nothing before a request");
         s.busy(MOUSE, 1.0, 1.0);
-        assert_eq!(s.at(MOUSE, 1.0, 1.0).unwrap().tip, [124.0, 120.0]);
+        assert_eq!(s.at(1.0, 1.0).unwrap().tip, [124.0, 120.0]);
         let wait = s.go([900.0, 500.0], MOUSE, 1.0, 2.0);
         assert!((0.3..0.7).contains(&wait), "{wait}");
-        let half = s.at(MOUSE, 1.0, 2.0 + wait / 2.0).unwrap();
+        let half = s.at(1.0, 2.0 + wait / 2.0).unwrap();
         assert!(!half.trail.is_empty() && half.lean != 0.0 && half.size > 1.0);
-        let there = s.at(MOUSE, 1.0, 2.0 + wait).unwrap();
+        let there = s.at(1.0, 2.0 + wait).unwrap();
         assert_eq!((there.tip, there.lean, there.size), ([900.0, 500.0], 0.0, 1.0));
         assert!(there.ripple.is_some() && there.trail.is_empty());
-        // The pointer moves on; the arrow stays where the agent works.
-        assert_eq!(s.at([5.0, 5.0], 1.0, 9.0).unwrap().tip, [900.0, 500.0]);
-        assert!(s.at(MOUSE, 1.0, 9.0).unwrap().shimmer.is_some(), "it thinks");
+        // It stays where the agent works.
+        assert_eq!(s.at(1.0, 9.0).unwrap().tip, [900.0, 500.0]);
+        assert!(s.at(1.0, 9.0).unwrap().shimmer.is_some(), "it thinks");
         s.rest(true, 10.0);
-        assert!(s.at(MOUSE, 1.0, 10.5).unwrap().check == 1.0);
-        assert!(s.at(MOUSE, 1.0, 11.5).is_none() && !s.shown());
+        assert!(s.at(1.0, 10.5).unwrap().check == 1.0);
+        assert!(s.at(1.0, 11.5).is_none() && !s.shown());
     }
 
     #[test]
-    fn it_follows_the_pointer_until_it_acts_and_leaves_at_once_when_it_did_not() {
+    fn it_has_its_own_place_and_leaves_at_once_when_it_did_nothing() {
         let mut s = Stage::default();
         s.busy(MOUSE, 1.0, 0.0);
         for i in 1..200 {
-            s.at([700.0, 300.0], 1.0, i as f64 / 60.0);
+            assert_eq!(s.at(1.0, i as f64 / 60.0).unwrap().tip, [124.0, 120.0]);
         }
-        let tip = s.at([700.0, 300.0], 1.0, 3.4).unwrap().tip;
-        assert!(distance(tip, [724.0, 320.0]) < 1.0, "{tip:?}");
         s.rest(true, 4.0);
-        let leaving = s.at(MOUSE, 1.0, 4.1).unwrap();
+        let leaving = s.at(1.0, 4.1).unwrap();
         assert!(leaving.alpha < 1.0 && leaving.check == 0.0);
-        assert!(s.at(MOUSE, 1.0, 4.4).is_none());
+        assert!(s.at(1.0, 4.4).is_none());
+    }
+
+    #[test]
+    fn the_next_request_begins_where_the_last_one_ended() {
+        let mut s = Stage::default();
+        s.go([900.0, 500.0], MOUSE, 1.0, 0.0);
+        s.at(1.0, 2.0);
+        s.rest(true, 2.0);
+        assert!(s.at(1.0, 9.0).is_none());
+        s.busy([30.0, 40.0], 1.0, 20.0);
+        assert_eq!(s.at(1.0, 20.5).unwrap().tip, [900.0, 500.0], "not where the user's pointer is by now");
     }
 
     #[test]
@@ -631,24 +631,24 @@ mod tests {
         s.busy(MOUSE, 1.0, 0.0);
         s.go([400.0, 400.0], MOUSE, 1.0, 0.0);
         s.rest(false, 2.0);
-        let leaving = s.at(MOUSE, 1.0, 2.1).unwrap();
+        let leaving = s.at(1.0, 2.1).unwrap();
         assert!(leaving.check == 0.0 && leaving.alpha < 1.0);
-        assert!(s.at(MOUSE, 1.0, 2.4).is_none());
+        assert!(s.at(1.0, 2.4).is_none());
     }
 
     #[test]
     fn the_same_place_again_needs_no_flight_and_still_mode_has_none() {
         let mut s = Stage::default();
         s.go([400.0, 400.0], MOUSE, 1.0, 0.0);
-        s.at(MOUSE, 1.0, 2.0);
+        s.at(1.0, 2.0);
         assert_eq!(s.go([401.0, 400.0], MOUSE, 1.0, 3.0), 0.0);
-        assert!(s.at(MOUSE, 1.0, 3.0).unwrap().ripple.is_some());
+        assert!(s.at(1.0, 3.0).unwrap().ripple.is_some());
         let mut s = Stage {
             still: true,
             ..Stage::default()
         };
         assert!(s.go([400.0, 400.0], MOUSE, 1.0, 0.0) < 0.2);
-        assert_eq!(s.at(MOUSE, 1.0, 0.0).unwrap().tip, [400.0, 400.0]);
+        assert_eq!(s.at(1.0, 0.0).unwrap().tip, [400.0, 400.0]);
     }
 
     #[test]
@@ -665,11 +665,11 @@ mod tests {
         assert!(drag_path(&events[..2]).is_empty(), "a press alone is no drag");
         let mut s = Stage::default();
         s.go([10.0, 10.0], [10.0, 10.0], 1.0, 0.0);
-        s.at(MOUSE, 1.0, 1.0);
+        s.at(1.0, 1.0);
         s.drag(path, 1.0);
-        let on = s.at(MOUSE, 1.0, 1.05).unwrap().tip;
+        let on = s.at(1.0, 1.05).unwrap().tip;
         assert!((on[0] - 60.0).abs() < 0.01, "{on:?}");
-        assert_eq!(s.at(MOUSE, 1.0, 1.2).unwrap().tip, [110.0, 10.0]);
+        assert_eq!(s.at(1.0, 1.2).unwrap().tip, [110.0, 10.0]);
     }
 
     #[test]

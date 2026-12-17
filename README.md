@@ -31,19 +31,22 @@ Esc twice stops it, always.
 
 ## Install
 
-Windows 10 or 11, 64-bit. Download `freefall-…-x64.zip` from the [releases](https://github.com/spixyy7/freefall-windows/releases), unpack it anywhere, and open a terminal in that folder. Python is in it. The program is not signed, so Windows may ask before the first start.
+Windows 10 or 11, 64-bit. Download `Freefall-…-setup.exe` from the [releases](https://github.com/spixyy7/freefall-windows/releases) and run it. It installs for you only, without administrator rights, and puts Freefall in the Start menu; Windows' list of programs removes it. Python is in it. The program is not signed, so Windows may ask before the first start.
 
 ```powershell
+cd "$env:LOCALAPPDATA\Programs\Freefall"
 .\freefall.cmd talk --check claude    # is Claude Code here and signed in? "chatgpt" for Codex
 .\freefall.cmd --help
 ```
+
+`freefall-…-x64.zip` is the same without an installer: unpack it anywhere and open a terminal in that folder.
 
 `freefall talk` is made for another program to start, as SpaleVoice does. `freefall.cmd` without arguments asks for a task and shows what Freefall would do, without doing it.
 
 Check the download against the SHA-256 in the release notes:
 
 ```powershell
-Get-FileHash .\freefall-0.2.0-windows.1-x64.zip
+Get-FileHash .\Freefall-0.2.0-windows.2-setup.exe
 ```
 
 From source, with Rust and Python 3.11 or newer:
@@ -56,7 +59,7 @@ python -m venv .venv
 .venv\Scripts\freefall talk --check claude
 ```
 
-The packed folder is made by `clients/windows/packaging/build-msi.ps1 -StageOnly`.
+The packed folder is made by `clients/windows/packaging/build-msi.ps1 -StageOnly`, and the setup program from that folder by `makensis /DVERSION=… clients/windows/packaging/setup.nsi`.
 
 ## What leaves your computer
 

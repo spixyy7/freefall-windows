@@ -321,8 +321,8 @@ fn live(shared: &Shared, mut pane: Pane, paint: &Paint) {
             }
             continue;
         }
-        let at = pointer();
-        let scene = stage.at(at, scale(at), shared.clock.elapsed().as_secs_f64());
+        let at = scale(stage.tip());
+        let scene = stage.at(at, shared.clock.elapsed().as_secs_f64());
         drop(stage);
         let Some(scene) = scene else { continue };
         if last.as_ref() != Some(&scene) {
