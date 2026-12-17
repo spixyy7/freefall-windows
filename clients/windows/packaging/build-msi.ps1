@@ -37,7 +37,10 @@ param(
   [string] $WixVersion = "5.0.2",
   # Stop before the MSI: out\stage is the whole program, for an app that ships
   # it inside its own installer and runs `brain\python\python.exe -I -m freefall.cli talk`.
-  [switch] $StageOnly
+  [switch] $StageOnly,
+  # A folder with the wheels of the lock already in it, for a slow network.
+  # They are held to the same hashes.
+  [string] $Wheels = ""
 )
 
 $ErrorActionPreference = "Stop"
@@ -168,6 +171,7 @@ $Pip = Join-Path $BuildVenv "Scripts\python.exe"
 $Common = @("-I", "-m", "pip", "install", "--disable-pip-version-check", "--no-cache-dir", "--no-compile",
   "--no-warn-script-location", "--no-deps")
 $Locked = @("--require-hashes", "--only-binary", ":all:", "--index-url", "https://pypi.org/simple", "-r", $Lock)
+if ($Wheels) { $Locked = @("--require-hashes", "--only-binary", ":all:", "--no-index", "--find-links", $Wheels, "-r", $Lock) }
 & $Pip @Common @Locked
 if ($LASTEXITCODE -ne 0) { throw "pip could not install the locked wheels into the build venv" }
 # The venv holds the same locked set: every dependency's own requirements are met.
@@ -232,12 +236,13 @@ if ($LASTEXITCODE -ne 0) { throw "the bundled brain does not import" }
 # What mcp needs of the pruned pywin32 (Job Objects for stdio child processes).
 & $Python -I -B -c "import pywintypes, win32api, win32con, win32job, mcp.os.win32.utilities; print('pywin32 ok')"
 if ($LASTEXITCODE -ne 0) { throw "pywin32 as pruned does not import" }
-# The two launchers: freefall.cmd (the Start menu entry) starts the brain
-# through freefall-brain.cmd and asks for tasks. cmd.exe runs them, so no new
-# program ships. Written with CRLF line ends: cmd can miss a `goto` label in a
-# file with LF only, whatever the checkout's line ends are.
+# The launchers: freefall.cmd (the Start menu entry) starts the brain through
+# freefall-brain.cmd and asks for tasks; bin\freefall-brain.cmd runs that one
+# from PATH, which holds only bin\ (public #1105). cmd.exe runs them, so no
+# new program ships. Written with CRLF line ends: cmd can miss a `goto` label
+# in a file with LF only, whatever the checkout's line ends are.
 function Test-Ascii([string] $Text) { -not @($Text.ToCharArray() | Where-Object { [int] $_ -gt 127 }) }
-foreach ($Launcher in @("freefall.cmd", "freefall-brain.cmd")) {
+foreach ($Launcher in @("freefall.cmd", "freefall-brain.cmd", "bin\freefall-brain.cmd")) {
   $Text = [IO.File]::ReadAllText((Join-Path $Here $Launcher))
   if (-not (Test-Ascii $Text)) { throw "$Launcher must be ASCII" }
   [IO.File]::WriteAllText((Join-Path $Stage $Launcher), ($Text -replace "`r?`n", "`r`n"), [Text.Encoding]::ASCII)
